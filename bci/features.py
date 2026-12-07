@@ -35,7 +35,8 @@ def is_artifact(seg: np.ndarray, thr: float) -> bool:
 
 
 def window_features(cfg: PipelineConfig, P: Processed, s: int, e: int) -> Window:
-    art = bool(cfg.artifact and is_artifact(P.clean[s:e], cfg.art_thr))
+    src = P.art if P.art is not None else P.clean
+    art = bool(cfg.artifact and is_artifact(src[s:e], cfg.art_thr))
     if cfg.feature == "csp":
         seg = P.proc[s:e] - P.proc[s:e].mean(axis=0)
         return Window(art, cov=seg.T @ seg / len(seg))
