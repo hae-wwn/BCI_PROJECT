@@ -8,6 +8,7 @@ from scipy.ndimage import uniform_filter1d
 from scipy.signal import sosfilt, welch
 
 from .config import PipelineConfig
+from .features import is_artifact
 from .pipeline import bandpass_sos, offline_cache
 
 
@@ -45,7 +46,7 @@ def erd_analysis(rec, cfg: PipelineConfig, band=(8.0, 13.0), pre: float = 1.0, p
         s = t.onset - npre
         if s < 0 or s + L > n:
             continue
-        if cfg.artifact and np.abs(P.clean[s:s + L]).max() > cfg.art_thr:
+        if cfg.artifact and is_artifact(P.art[s:s + L], cfg.art_thr):
             excluded += 1
             continue
         good.append(t)
