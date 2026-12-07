@@ -1,21 +1,25 @@
 """Real-time GUI: acquisition → preprocessing → features → classifier → decoding."""
 from __future__ import annotations
 
+import os
 import queue
 import random
+import sys
+import threading
 import time
+import webbrowser
 from pathlib import Path
 
 import numpy as np
 import pyqtgraph as pg
-from PySide6.QtCore import QRectF, Qt, QTimer
+from PySide6.QtCore import QObject, QProcess, QRectF, Qt, QTimer, Signal
 from PySide6.QtGui import QColor, QFont, QPainter
 from PySide6.QtWidgets import (QApplication, QCheckBox, QComboBox, QDoubleSpinBox, QFileDialog, QFormLayout,
                                QGridLayout, QGroupBox, QHBoxLayout, QLabel, QLineEdit, QMainWindow, QMessageBox,
                                QPlainTextEdit, QPushButton, QScrollArea, QSpinBox, QSplitter, QTableWidget,
                                QTableWidgetItem, QTabWidget, QTextBrowser, QVBoxLayout, QWidget)
 
-from .. import __version__
+from .. import __version__, updater
 from ..acquisition import Simulator, UnicornSerial, list_serial_ports
 from ..analysis import erd_analysis, psd
 from ..config import FEATURES, SPATIAL_FILTERS, PipelineConfig, parse_bands
@@ -120,11 +124,20 @@ def _ispin(v, lo, hi):
     return s
 
 
+class _UpdateBridge(QObject):
+    """Delivers results of the background update check to the GUI thread."""
+    done = Signal(object, bool)          # (UpdateInfo | Exception, manual)
+
+
 class MainWindow(QMainWindow):
     def __init__(self):
         super().__init__()
-        self.setWindowTitle(f"Unicorn EEG · 왼팔/오른팔 움직임 의도 디코딩  v{__version__}")
+        self.active_code = os.environ.get("BCI_ACTIVE_CODE", "source")
+        self.setWindowTitle(f"Unicorn EEG · 왼팔/오른팔 움직임 의도 디코딩  v{__version__}"
+                            + ("  (업데이트 적용됨)" if self.active_code.startswith("update") else ""))
         self.resize(1500, 950)
+        self._upd = _UpdateBridge()
+        self._upd.done.connect(self._on_update_result)
         self.rec = Recording()
         self.source = None
         self.model = None
@@ -150,11 +163,93 @@ class MainWindow(QMainWindow):
         self.t_dec = QTimer(self, interval=100, timeout=self._decode_tick)
         self.t_dec.start()
         self._update_ui()
-        self.log("시작. ① 입력을 고르고 연결하세요.")
+        self.log(f"시작 (v{__version__}, 코드: {self.active_code}). ① 입력을 고르고 연결하세요.")
+        if updater.is_frozen():
+            QTimer.singleShot(1500, lambda: self._check_update(manual=False))
+
+    # ================================================================= updates
+    def _build_menu(self):
+        m = self.menuBar().addMenu("도움말")
+        m.addAction("업데이트 확인", lambda: self._check_update(manual=True))
+        m.addAction("기본 버전으로 되돌리기", self._reset_updates)
+        m.addAction("릴리스 페이지 열기", lambda: webbrowser.open(f"https://github.com/{updater.REPO}/releases"))
+        m.addSeparator()
+        m.addAction("정보", lambda: QMessageBox.information(
+            self, "정보", f"BCI_MI v{__version__}\n코드: {self.active_code}\n런타임: r{updater.runtime_id()}\n"
+                        f"저장소: github.com/{updater.REPO}"))
+
+    def _check_update(self, manual: bool):
+        if not updater.is_frozen():
+            if manual:
+                QMessageBox.information(self, "업데이트", "소스에서 실행 중입니다. 'git pull'로 최신 코드를 받으세요.")
+            return
+
+        def work():
+            try:
+                res = updater.check(__version__)
+            except Exception as e:  # noqa: BLE001 - offline, private repo, rate limit ...
+                res = e
+            self._upd.done.emit(res, manual)
+
+        threading.Thread(target=work, daemon=True).start()
+        if manual:
+            self.log("업데이트 확인 중…")
+
+    def _on_update_result(self, res, manual: bool):
+        if isinstance(res, Exception):
+            self.log(f"업데이트 확인 실패: {res}")
+            if manual:
+                QMessageBox.warning(self, "업데이트", f"업데이트를 확인할 수 없습니다.\n(인터넷 연결 또는 저장소 공개 여부 확인)\n\n{res}")
+            return
+        if res.kind == "none":
+            self.log(f"최신 버전입니다 (v{__version__})")
+            if manual:
+                QMessageBox.information(self, "업데이트", f"최신 버전입니다 (v{__version__}).")
+            return
+        notes = (res.notes or "").strip()[:800]
+        if res.kind == "full":
+            if QMessageBox.question(self, "새 버전", f"새 버전 v{res.version}이 있습니다.\n이 버전은 프로그램 전체를 다시 받아야 합니다 "
+                                    f"(라이브러리 변경).\n\n{notes}\n\n릴리스 페이지를 열까요?") == QMessageBox.Yes:
+                webbrowser.open(res.page_url)
+            return
+        if self.mode != "idle":
+            self.log(f"새 버전 v{res.version} 있음 — 진행 중인 작업이 끝난 뒤 '도움말 → 업데이트 확인'으로 설치하세요.")
+            return
+        if QMessageBox.question(self, "업데이트", f"새 버전 v{res.version}이 있습니다 (현재 v{__version__}).\n\n{notes}\n\n"
+                                "지금 받을까요? (수백 KB, 다시 시작하면 적용)") != QMessageBox.Yes:
+            return
+        QApplication.setOverrideCursor(Qt.WaitCursor)
+        try:
+            updater.install_code_update(res)
+        except Exception as e:  # noqa: BLE001
+            QApplication.restoreOverrideCursor()
+            self._err(f"업데이트 실패: {e}")
+            return
+        QApplication.restoreOverrideCursor()
+        self.log(f"v{res.version} 설치됨 — 다시 시작하면 적용됩니다.")
+        if QMessageBox.question(self, "업데이트", f"v{res.version}을 받았습니다. 지금 다시 시작할까요?\n"
+                                "(녹화 데이터가 있다면 먼저 저장하세요)") == QMessageBox.Yes:
+            self._restart()
+
+    def _reset_updates(self):
+        if not updater.is_frozen():
+            QMessageBox.information(self, "업데이트", "소스에서 실행 중에는 해당 없습니다.")
+            return
+        updater.reset_updates()
+        if QMessageBox.question(self, "되돌리기", "내려받은 업데이트를 끄고 exe에 들어 있는 기본 코드로 돌아갑니다.\n"
+                                "지금 다시 시작할까요?") == QMessageBox.Yes:
+            self._restart()
+
+    def _restart(self):
+        if self.source is not None:
+            self.source.stop()
+        QProcess.startDetached(sys.executable, [a for a in sys.argv[1:] if a != "--reset-updates"])
+        QApplication.quit()
 
     # ================================================================= UI building
     def _build_ui(self):
         pg.setConfigOptions(antialias=True, background="#0a0c10", foreground="#8b93a7")
+        self._build_menu()
         root = QSplitter()
         self.setCentralWidget(root)
 
