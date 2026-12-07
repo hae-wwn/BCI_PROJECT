@@ -5,6 +5,7 @@ from dataclasses import dataclass
 
 import numpy as np
 from scipy.linalg import eigh
+from scipy.signal import detrend
 
 from .config import PipelineConfig
 from .constants import CH_NAMES
@@ -22,8 +23,19 @@ def _logvar(seg: np.ndarray) -> np.ndarray:
     return np.log(seg.var(axis=0) + 1e-9)
 
 
+def is_artifact(seg: np.ndarray, thr: float) -> bool:
+    """|x| > thr after removing each channel's linear trend in the window.
+
+    Detrending keeps slow drift / filter settling from flagging every window,
+    while blinks and electrode pops (fast, large) are still caught.
+    """
+    if len(seg) < 2:
+        return False
+    return bool(np.abs(detrend(seg, axis=0, type="linear")).max() > thr)
+
+
 def window_features(cfg: PipelineConfig, P: Processed, s: int, e: int) -> Window:
-    art = bool(cfg.artifact and np.abs(P.clean[s:e]).max() > cfg.art_thr)
+    art = bool(cfg.artifact and is_artifact(P.clean[s:e], cfg.art_thr))
     if cfg.feature == "csp":
         seg = P.proc[s:e] - P.proc[s:e].mean(axis=0)
         return Window(art, cov=seg.T @ seg / len(seg))
