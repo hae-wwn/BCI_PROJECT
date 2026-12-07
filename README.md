@@ -99,11 +99,13 @@ bci_mi.spec         PyInstaller 설정
 ## 배포 · 업데이트
 exe = **런타임**(Python·numpy·scipy·Qt, ~100 MB) + **코드**(`bci/`, 수백 KB). 코드만 바뀌면 앱이 작은 zip만 받아 교체합니다.
 
-배포 절차:
-1. `bci/__init__.py`의 `__version__`을 올림 (예: `0.2.0`)
+배포 절차 (자동):
+1. 변경 PR에서 `bci/__init__.py`의 `__version__`을 올림 (예: `0.2.0`)
 2. `requirements.txt`를 바꿨다면 `run_gui.py`의 `RUNTIME`도 +1 (전체 exe 재설치 필요)
-3. `git tag v0.2.0 && git push origin v0.2.0`
-4. Actions가 Release에 `BCI_MI-windows.zip`(전체) + `bci-code-r<RUNTIME>.zip`(코드) + `.sha256` 업로드
+3. `main`에 merge → Actions가 `v0.2.0` 태그·Release를 만들고 `BCI_MI-windows.zip`(전체) +
+   `bci-code-r<RUNTIME>.zip`(코드) + `.sha256` 업로드
+- 버전을 안 올린 merge는 Release를 만들지 않음 (빌드·테스트만)
+- 수동 배포도 가능: GitHub에서 `v*` 태그로 Release를 만들면 같은 파일이 붙음
 
 앱 쪽 동작:
 - 시작 시 GitHub Releases의 최신 버전 확인 (메뉴 `도움말 → 업데이트 확인`으로도 가능)
