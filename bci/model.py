@@ -33,11 +33,11 @@ def build_dataset(rec, cfg: PipelineConfig) -> list[TrialWindows]:
     fs = rec.fs
     W, step, s0 = round(cfg.win * fs), round(STEP_S * fs), round(START_S * fs)
     out = []
-    for t in rec.trials:
+    for t in rec.task_trials:                      # left/right only; rest (baseline) is not a decoder class
         end = min(t.onset + round(t.dur * fs), rec.n)
         wins = [window_features(cfg, P, e - W, e) for e in range(t.onset + s0 + W, end + 1, step)]
         if wins:
-            out.append(TrialWindows(t.label, wins))
+            out.append(TrialWindows(t.cls, wins))
     return out
 
 
@@ -135,7 +135,7 @@ def cross_validate(rec, cfg: PipelineConfig, k: int = 5, seed: int = 7) -> CVRes
             cm[t.label, pred] += 1
             ok_w += int(((d > 0).astype(int) == t.label).sum())
             n_w += len(d)
-    return CVResult(ok / len(usable), ok_w / n_w, cm, len(usable), len(rec.trials),
+    return CVResult(ok / len(usable), ok_w / n_w, cm, len(usable), len(rec.task_trials),
                     n_art / n_win if n_win else 0.0, n_l, n_r, chance_level(len(usable)), usable)
 
 

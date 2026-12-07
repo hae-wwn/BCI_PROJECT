@@ -33,7 +33,7 @@ def erd_analysis(rec, cfg: PipelineConfig, band=(8.0, 13.0), pre: float = 1.0, p
     cfg_c = cfg.with_(feature="logvar")
     P = offline_cache.get(rec, cfg_c)
     fs, n = rec.fs, rec.n
-    dur = min(t.dur for t in rec.trials)
+    dur = min(t.dur for t in rec.task_trials)
     npre, npost, ncue = round(pre * fs), round(post * fs), round(dur * fs)
     L = npre + ncue + npost
     t_axis = (np.arange(L) - npre) / fs
@@ -42,7 +42,7 @@ def erd_analysis(rec, cfg: PipelineConfig, band=(8.0, 13.0), pre: float = 1.0, p
 
     good = []
     excluded = 0
-    for t in rec.trials:
+    for t in rec.task_trials:
         s = t.onset - npre
         if s < 0 or s + L > n:
             continue
@@ -56,7 +56,7 @@ def erd_analysis(rec, cfg: PipelineConfig, band=(8.0, 13.0), pre: float = 1.0, p
         erd, ps, cnt = {}, {}, {}
         freqs = np.array([])
         for lab in (0, 1):
-            tr = [t for t in good if t.label == lab]
+            tr = [t for t in good if t.cls == lab]
             cnt[lab] = len(tr)
             if not tr:
                 continue
