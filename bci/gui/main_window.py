@@ -1,0 +1,1042 @@
+"""Real-time GUI: acquisition → preprocessing → features → classifier → decoding."""
+from __future__ import annotations
+
+import os
+import queue
+import random
+import sys
+import threading
+import time
+import webbrowser
+from pathlib import Path
+
+import numpy as np
+import pyqtgraph as pg
+from PySide6.QtCore import QObject, QProcess, QRectF, Qt, QTimer, Signal
+from PySide6.QtGui import QColor, QFont, QPainter
+from PySide6.QtWidgets import (QApplication, QCheckBox, QComboBox, QDoubleSpinBox, QFileDialog, QFormLayout,
+                               QGridLayout, QGroupBox, QHBoxLayout, QLabel, QLineEdit, QMainWindow, QMessageBox,
+                               QPlainTextEdit, QPushButton, QScrollArea, QSpinBox, QSplitter, QTableWidget,
+                               QTableWidgetItem, QTabWidget, QTextBrowser, QVBoxLayout, QWidget)
+
+from .. import __version__, updater
+from ..acquisition import Simulator, UnicornSerial, list_serial_ports
+from ..analysis import erd_analysis, psd
+from ..config import FEATURES, SPATIAL_FILTERS, PipelineConfig, parse_bands
+from ..constants import CH_NAMES, FS
+from ..features import feature_names, window_features
+from ..model import compare_pipelines, train
+from ..pipeline import Pipeline, Processed, offline_cache
+from ..recording import Recording
+
+C_LEFT, C_RIGHT = "#4f8cff", "#ff7a59"
+TRACE_COLORS = ["#9fb4ff", "#ffb59f", "#9fe3c4", "#e6c27a", "#c9a0ff", "#7fd6e6", "#ff9fd0", "#cfcfcf"]
+
+STYLE = """
+QWidget { background:#0e1014; color:#e7e9ef; font-size:12.5px; }
+QGroupBox { border:1px solid #262b36; border-radius:8px; margin-top:14px; padding:8px 8px 6px 8px; font-weight:600; }
+QGroupBox::title { subcontrol-origin: margin; left:10px; padding:0 4px; color:#c9cdd8; }
+QPushButton { background:#222736; border:1px solid #2f3546; border-radius:6px; padding:6px 10px; }
+QPushButton:hover { background:#2a3043; } QPushButton:disabled { color:#5a6070; background:#181b23; }
+QPushButton#primary { background:#284a91; border-color:#3a5fb3; }
+QPushButton#stop { background:#4a2323; border-color:#6a3030; }
+QLineEdit, QComboBox, QSpinBox, QDoubleSpinBox { background:#161920; border:1px solid #2a2f3a; border-radius:5px; padding:2px 5px; }
+QTabWidget::pane { border:1px solid #262b36; border-radius:6px; }
+QTabBar::tab { background:#161920; padding:6px 12px; border:1px solid #262b36; border-bottom:none; margin-right:2px; }
+QTabBar::tab:selected { background:#232a3c; }
+QLabel#help { color:#8b93a7; font-size:11.5px; }
+QTableWidget { gridline-color:#262b36; }
+QHeaderView::section { background:#161920; color:#8b93a7; border:none; padding:4px; }
+"""
+
+
+class Ring:
+    def __init__(self, n: int, nc: int):
+        self.a = np.zeros((n, nc))
+        self.i = 0
+        self.len = 0
+
+    def push(self, x: np.ndarray) -> None:
+        n = len(self.a)
+        for row in (x if len(x) <= n else x[-n:]):
+            self.a[self.i] = row
+            self.i = (self.i + 1) % n
+        self.len = min(n, self.len + len(x))
+
+    def last(self, k: int) -> np.ndarray:
+        k = min(k, self.len)
+        idx = (self.i - k + np.arange(k)) % len(self.a)
+        return self.a[idx]
+
+
+class ProbBar(QWidget):
+    def __init__(self):
+        super().__init__()
+        self.p = 0.5
+        self.active = False
+        self.dim = False
+        self.setMinimumHeight(38)
+
+    def set(self, p: float, dim: bool = False):
+        self.p, self.dim = p, dim
+        self.update()
+
+    def paintEvent(self, _):
+        g = QPainter(self)
+        g.setRenderHint(QPainter.Antialiasing)
+        w, h = self.width(), self.height()
+        g.fillRect(0, 0, w, h, QColor("#0a0c10"))
+        if self.active:
+            x = (self.p - 0.5) * w
+            col = QColor(C_LEFT if self.p < 0.5 else C_RIGHT)
+            if self.dim:
+                col.setAlpha(80)
+            g.setBrush(col)
+            g.setPen(Qt.NoPen)
+            g.drawRoundedRect(QRectF(w / 2 + min(0, x), 6, abs(x), h - 12), 4, 4)
+        g.setPen(QColor("#3a4050"))
+        g.drawLine(w // 2, 0, w // 2, h)
+        g.setPen(QColor("#8b93a7"))
+        g.drawText(10, h // 2 + 5, "← 왼팔")
+        g.drawText(w - 70, h // 2 + 5, "오른팔 →")
+
+
+def _help(text: str) -> QLabel:
+    lb = QLabel(text)
+    lb.setObjectName("help")
+    lb.setWordWrap(True)
+    return lb
+
+
+def _dspin(v, lo, hi, step=0.5, dec=1):
+    s = QDoubleSpinBox()
+    s.setRange(lo, hi)
+    s.setDecimals(dec)
+    s.setSingleStep(step)
+    s.setValue(v)
+    return s
+
+
+def _ispin(v, lo, hi):
+    s = QSpinBox()
+    s.setRange(lo, hi)
+    s.setValue(v)
+    return s
+
+
+class _UpdateBridge(QObject):
+    """Delivers results of the background update check to the GUI thread."""
+    done = Signal(object, bool)          # (UpdateInfo | Exception, manual)
+
+
+class MainWindow(QMainWindow):
+    def __init__(self):
+        super().__init__()
+        self.active_code = os.environ.get("BCI_ACTIVE_CODE", "source")
+        self.setWindowTitle(f"Unicorn EEG · 왼팔/오른팔 움직임 의도 디코딩  v{__version__}"
+                            + ("  (업데이트 적용됨)" if self.active_code.startswith("update") else ""))
+        self.resize(1500, 950)
+        self._upd = _UpdateBridge()
+        self._upd.done.connect(self._on_update_result)
+        self.rec = Recording()
+        self.source = None
+        self.model = None
+        self.mode = "idle"            # idle | calib | online | test
+        self.disp = None
+        self.online = None
+        self.rate_count = 0
+        self.prob_ema = 0.5
+        self.test_trial = None
+        self.test_res: list[bool] = []
+        self._para = None
+        self._build_ui()
+        self._rebuild_disp()
+
+        self.t_data = QTimer(self, interval=30, timeout=self._drain)
+        self.t_data.start()
+        self.t_plot = QTimer(self, interval=60, timeout=self._draw_signal)
+        self.t_plot.start()
+        self.t_psd = QTimer(self, interval=500, timeout=self._draw_psd)
+        self.t_psd.start()
+        self.t_stat = QTimer(self, interval=1000, timeout=self._status_tick)
+        self.t_stat.start()
+        self.t_dec = QTimer(self, interval=100, timeout=self._decode_tick)
+        self.t_dec.start()
+        self._update_ui()
+        self.log(f"시작 (v{__version__}, 코드: {self.active_code}). ① 입력을 고르고 연결하세요.")
+        if updater.is_frozen():
+            QTimer.singleShot(1500, lambda: self._check_update(manual=False))
+
+    # ================================================================= updates
+    def _build_menu(self):
+        m = self.menuBar().addMenu("도움말")
+        m.addAction("업데이트 확인", lambda: self._check_update(manual=True))
+        m.addAction("기본 버전으로 되돌리기", self._reset_updates)
+        m.addAction("릴리스 페이지 열기", lambda: webbrowser.open(f"https://github.com/{updater.REPO}/releases"))
+        m.addSeparator()
+        m.addAction("정보", lambda: QMessageBox.information(
+            self, "정보", f"BCI_MI v{__version__}\n코드: {self.active_code}\n런타임: r{updater.runtime_id()}\n"
+                        f"저장소: github.com/{updater.REPO}"))
+
+    def _check_update(self, manual: bool):
+        if not updater.is_frozen():
+            if manual:
+                QMessageBox.information(self, "업데이트", "소스에서 실행 중입니다. 'git pull'로 최신 코드를 받으세요.")
+            return
+
+        def work():
+            try:
+                res = updater.check(__version__)
+            except Exception as e:  # noqa: BLE001 - offline, private repo, rate limit ...
+                res = e
+            self._upd.done.emit(res, manual)
+
+        threading.Thread(target=work, daemon=True).start()
+        if manual:
+            self.log("업데이트 확인 중…")
+
+    def _on_update_result(self, res, manual: bool):
+        if isinstance(res, Exception):
+            self.log(f"업데이트 확인 실패: {res}")
+            if manual:
+                QMessageBox.warning(self, "업데이트", f"업데이트를 확인할 수 없습니다.\n(인터넷 연결 또는 저장소 공개 여부 확인)\n\n{res}")
+            return
+        if res.kind == "none":
+            self.log(f"최신 버전입니다 (v{__version__})")
+            if manual:
+                QMessageBox.information(self, "업데이트", f"최신 버전입니다 (v{__version__}).")
+            return
+        notes = (res.notes or "").strip()[:800]
+        if res.kind == "full":
+            if QMessageBox.question(self, "새 버전", f"새 버전 v{res.version}이 있습니다.\n이 버전은 프로그램 전체를 다시 받아야 합니다 "
+                                    f"(라이브러리 변경).\n\n{notes}\n\n릴리스 페이지를 열까요?") == QMessageBox.Yes:
+                webbrowser.open(res.page_url)
+            return
+        if self.mode != "idle":
+            self.log(f"새 버전 v{res.version} 있음 — 진행 중인 작업이 끝난 뒤 '도움말 → 업데이트 확인'으로 설치하세요.")
+            return
+        if QMessageBox.question(self, "업데이트", f"새 버전 v{res.version}이 있습니다 (현재 v{__version__}).\n\n{notes}\n\n"
+                                "지금 받을까요? (수백 KB, 다시 시작하면 적용)") != QMessageBox.Yes:
+            return
+        QApplication.setOverrideCursor(Qt.WaitCursor)
+        try:
+            updater.install_code_update(res)
+        except Exception as e:  # noqa: BLE001
+            QApplication.restoreOverrideCursor()
+            self._err(f"업데이트 실패: {e}")
+            return
+        QApplication.restoreOverrideCursor()
+        self.log(f"v{res.version} 설치됨 — 다시 시작하면 적용됩니다.")
+        if QMessageBox.question(self, "업데이트", f"v{res.version}을 받았습니다. 지금 다시 시작할까요?\n"
+                                "(녹화 데이터가 있다면 먼저 저장하세요)") == QMessageBox.Yes:
+            self._restart()
+
+    def _reset_updates(self):
+        if not updater.is_frozen():
+            QMessageBox.information(self, "업데이트", "소스에서 실행 중에는 해당 없습니다.")
+            return
+        updater.reset_updates()
+        if QMessageBox.question(self, "되돌리기", "내려받은 업데이트를 끄고 exe에 들어 있는 기본 코드로 돌아갑니다.\n"
+                                "지금 다시 시작할까요?") == QMessageBox.Yes:
+            self._restart()
+
+    def _restart(self):
+        if self.source is not None:
+            self.source.stop()
+        QProcess.startDetached(sys.executable, [a for a in sys.argv[1:] if a != "--reset-updates"])
+        QApplication.quit()
+
+    # ================================================================= UI building
+    def _build_ui(self):
+        pg.setConfigOptions(antialias=True, background="#0a0c10", foreground="#8b93a7")
+        self._build_menu()
+        root = QSplitter()
+        self.setCentralWidget(root)
+
+        side = QWidget()
+        sv = QVBoxLayout(side)
+        sv.setSpacing(4)
+
+        # 1. input
+        g = QGroupBox("① 신호 입력 · 녹화")
+        f = QFormLayout(g)
+        self.cb_src = QComboBox()
+        self.cb_src.addItems(["Unicorn (Bluetooth 시리얼)", "시뮬레이터"])
+        f.addRow("입력", self.cb_src)
+        h = QHBoxLayout()
+        self.cb_port = QComboBox()
+        self.btn_refresh = QPushButton("↻")
+        self.btn_refresh.setFixedWidth(32)
+        h.addWidget(self.cb_port, 1)
+        h.addWidget(self.btn_refresh)
+        self.row_port = QWidget()
+        self.row_port.setLayout(h)
+        h.setContentsMargins(0, 0, 0, 0)
+        f.addRow("포트", self.row_port)
+        self.btn_conn = QPushButton("연결 · 녹화 시작")
+        self.btn_conn.setObjectName("primary")
+        f.addRow(self.btn_conn)
+        self.lb_conn_help = _help("")
+        f.addRow(self.lb_conn_help)
+        h2 = QHBoxLayout()
+        self.btn_save, self.btn_load, self.btn_clear = QPushButton("저장"), QPushButton("불러오기"), QPushButton("초기화")
+        for b in (self.btn_save, self.btn_load, self.btn_clear):
+            h2.addWidget(b)
+        f.addRow(h2)
+        sv.addWidget(g)
+
+        # 2. channels
+        g = QGroupBox("② 채널 선택")
+        gl = QGridLayout(g)
+        self.ch_boxes = []
+        for i, n in enumerate(CH_NAMES):
+            cb = QCheckBox(n)
+            cb.setChecked(i in (1, 3))
+            self.ch_boxes.append(cb)
+            gl.addWidget(cb, i // 4, i % 4)
+        gl.addWidget(_help("C3(오른팔)·C4(왼팔)가 핵심. Cz 추가 시 CSP에 도움이 될 수 있어요."), 2, 0, 1, 4)
+        sv.addWidget(g)
+
+        # 3. preprocessing
+        g = QGroupBox("③ 전처리 (순서대로 적용)")
+        f = QFormLayout(g)
+        self.ck_hp = QCheckBox("고역통과 (DC·드리프트 제거)")
+        self.ck_hp.setChecked(True)
+        self.sp_hp = _dspin(0.5, 0.1, 5, 0.1)
+        f.addRow(self.ck_hp, self.sp_hp)
+        self.ck_notch = QCheckBox("전원 노치")
+        self.ck_notch.setChecked(True)
+        self.cb_notch = QComboBox()
+        self.cb_notch.addItems(["60 Hz", "50 Hz"])
+        f.addRow(self.ck_notch, self.cb_notch)
+        self.cb_spatial = QComboBox()
+        for k, v in SPATIAL_FILTERS.items():
+            self.cb_spatial.addItem(v, k)
+        self.cb_spatial.setCurrentIndex(1)
+        f.addRow("공간 필터", self.cb_spatial)
+        self.ck_bp = QCheckBox("대역통과")
+        self.ck_bp.setChecked(True)
+        hb = QHBoxLayout()
+        self.sp_lo, self.sp_hi = _dspin(8, 0.5, 100, 1), _dspin(30, 1, 120, 1)
+        hb.addWidget(self.sp_lo)
+        hb.addWidget(QLabel("–"))
+        hb.addWidget(self.sp_hi)
+        hb.addWidget(QLabel("Hz"))
+        f.addRow(self.ck_bp, hb)
+        self.ck_art = QCheckBox("아티팩트 창 제외 >")
+        self.ck_art.setChecked(True)
+        self.sp_art = _dspin(80, 10, 1000, 10, 0)
+        f.addRow(self.ck_art, self.sp_art)
+        f.addRow(_help("고역통과: Unicorn DC 오프셋·드리프트 제거 · 노치: 한국 60 Hz · CAR: 공통 성분 제거 · "
+                       "대역통과: μ(8–13)/β(13–30) · 아티팩트: 깜빡임·움직임 구간(μV) 제외"))
+        sv.addWidget(g)
+
+        # 4-5. features / classifier
+        g = QGroupBox("④ 특징 · ⑤ 분류기")
+        f = QFormLayout(g)
+        self.cb_feat = QComboBox()
+        for k, v in FEATURES.items():
+            self.cb_feat.addItem(v, k)
+        f.addRow("특징", self.cb_feat)
+        self.le_bands = QLineEdit("8-13, 13-30")
+        f.addRow("세부 대역", self.le_bands)
+        self.sp_win = _dspin(1.0, 0.5, 3.0, 0.25, 2)
+        f.addRow("분석 창 (s)", self.sp_win)
+        self.sp_lam = _dspin(0.1, 0.0, 1.0, 0.05, 2)
+        f.addRow("LDA shrinkage λ", self.sp_lam)
+        sv.addWidget(g)
+
+        # paradigm
+        g = QGroupBox("패러다임")
+        f = QFormLayout(g)
+        self.cb_task = QComboBox()
+        self.cb_task.addItems(["실제 움직임", "움직임 상상 (MI)"])
+        f.addRow("과제", self.cb_task)
+        self.sp_ntrial = _ispin(20, 4, 100)
+        f.addRow("클래스당 trial", self.sp_ntrial)
+        self.sp_fix = _dspin(2.0, 1.0, 10, 0.5)
+        f.addRow("준비 + (s)", self.sp_fix)
+        self.sp_cue = _dspin(4.0, 2.0, 10, 0.5)
+        f.addRow("큐 (s)", self.sp_cue)
+        hr = QHBoxLayout()
+        self.sp_r0, self.sp_r1 = _dspin(2.0, 0.0, 10, 0.5), _dspin(3.0, 0.0, 10, 0.5)
+        hr.addWidget(self.sp_r0)
+        hr.addWidget(QLabel("–"))
+        hr.addWidget(self.sp_r1)
+        f.addRow("휴식 (s)", hr)
+        self.ck_beep = QCheckBox("큐 소리")
+        self.ck_beep.setChecked(True)
+        f.addRow(self.ck_beep)
+        sv.addWidget(g)
+
+        # 6. run
+        g = QGroupBox("⑥ 실행")
+        v = QVBoxLayout(g)
+        self.btn_calib = QPushButton("학습 데이터 녹화 (캘리브레이션)")
+        self.btn_calib.setObjectName("primary")
+        self.btn_train = QPushButton("학습 + 교차검증")
+        self.btn_cmp = QPushButton("전처리 방법 비교")
+        self.btn_online = QPushButton("실시간 디코딩 (자유)")
+        self.btn_test = QPushButton("온라인 테스트 (큐 + 채점)")
+        self.btn_stop = QPushButton("중지")
+        self.btn_stop.setObjectName("stop")
+        for b in (self.btn_calib, self.btn_train, self.btn_cmp, self.btn_online, self.btn_test, self.btn_stop):
+            v.addWidget(b)
+        sv.addWidget(g)
+        sv.addStretch(1)
+
+        scroll = QScrollArea()
+        scroll.setWidget(side)
+        scroll.setWidgetResizable(True)
+        scroll.setHorizontalScrollBarPolicy(Qt.ScrollBarAlwaysOff)
+        side.setMinimumWidth(400)
+        scroll.setMinimumWidth(420)
+        root.addWidget(scroll)
+
+        # ---------------- right side
+        right = QWidget()
+        rv = QVBoxLayout(right)
+        top = QHBoxLayout()
+        self.lb_status = {k: QLabel() for k in ("conn", "rate", "dur", "trials", "model")}
+        for lb in self.lb_status.values():
+            lb.setStyleSheet("background:#262b36;border-radius:9px;padding:3px 10px;color:#8b93a7;")
+            top.addWidget(lb)
+        top.addStretch(1)
+        rv.addLayout(top)
+        self.lb_status["rate"].setText("0 Hz")
+
+        stim_box = QWidget()
+        stim_box.setStyleSheet("background:#0a0c10;border-radius:10px;")
+        sb = QVBoxLayout(stim_box)
+        self.lb_prog = QLabel("")
+        self.lb_prog.setAlignment(Qt.AlignRight)
+        self.lb_prog.setStyleSheet("color:#8b93a7;background:transparent;")
+        self.lb_stim = QLabel("·")
+        self.lb_stim.setAlignment(Qt.AlignCenter)
+        self.lb_stim.setFont(QFont("Arial", 84, QFont.Bold))
+        self.lb_stim.setStyleSheet("background:transparent;")
+        self.lb_stim_sub = QLabel("① 연결 후 학습 데이터를 녹화하세요")
+        self.lb_stim_sub.setAlignment(Qt.AlignCenter)
+        self.lb_stim_sub.setStyleSheet("color:#8b93a7;font-size:14px;background:transparent;")
+        sb.addWidget(self.lb_prog)
+        sb.addWidget(self.lb_stim, 1)
+        sb.addWidget(self.lb_stim_sub)
+        stim_box.setMinimumHeight(220)
+        rv.addWidget(stim_box)
+        self.prob = ProbBar()
+        rv.addWidget(self.prob)
+        self.lb_prob = QLabel(" ")
+        self.lb_prob.setStyleSheet("color:#8b93a7;")
+        rv.addWidget(self.lb_prob)
+
+        self.tabs = QTabWidget()
+        rv.addWidget(self.tabs, 1)
+
+        # signal tab
+        w = QWidget()
+        wl = QVBoxLayout(w)
+        hh = QHBoxLayout()
+        self.cb_stage = QComboBox()
+        self.cb_stage.addItem("원신호 (창 평균 제거)", "raw")
+        self.cb_stage.addItem("고역통과·노치·공간필터 후", "clean")
+        self.cb_stage.addItem("최종 (대역통과 후)", "proc")
+        self.cb_stage.setCurrentIndex(2)
+        self.cb_scale = QComboBox()
+        for t, d in (("자동", 0), ("±25 μV", 25), ("±50 μV", 50), ("±100 μV", 100), ("±500 μV", 500)):
+            self.cb_scale.addItem(t, d)
+        hh.addWidget(QLabel("표시 단계"))
+        hh.addWidget(self.cb_stage)
+        hh.addWidget(QLabel("범위"))
+        hh.addWidget(self.cb_scale)
+        hh.addStretch(1)
+        wl.addLayout(hh)
+        self.sig_view = pg.GraphicsLayoutWidget()
+        wl.addWidget(self.sig_view)
+        self.tabs.addTab(w, "실시간 신호")
+
+        self.psd_plot = pg.PlotWidget(title="PSD (최근 2초, 표시 단계 기준)")
+        self.psd_plot.setLabel("bottom", "Hz")
+        self.psd_plot.setLabel("left", "dB (μV²/Hz)")
+        self.psd_plot.addLegend()
+        self.psd_plot.addItem(pg.LinearRegionItem((8, 13), movable=False, brush=(79, 140, 255, 25)))
+        self.tabs.addTab(self.psd_plot, "스펙트럼")
+
+        w = QWidget()
+        wl = QVBoxLayout(w)
+        hh = QHBoxLayout()
+        self.sp_erd_lo, self.sp_erd_hi = _dspin(8, 1, 100, 1), _dspin(13, 2, 120, 1)
+        self.btn_erd = QPushButton("분석")
+        hh.addWidget(QLabel("ERD 대역"))
+        hh.addWidget(self.sp_erd_lo)
+        hh.addWidget(QLabel("–"))
+        hh.addWidget(self.sp_erd_hi)
+        hh.addWidget(QLabel("Hz"))
+        hh.addWidget(self.btn_erd)
+        hh.addStretch(1)
+        wl.addLayout(hh)
+        self.erd_view = pg.GraphicsLayoutWidget()
+        wl.addWidget(self.erd_view, 1)
+        self.lb_erd = _help("학습 데이터 녹화 후 '분석' → 채널별 큐 동안 PSD(왼쪽)와 큐 전 1초 대비 대역 파워 변화 ERD%(오른쪽). "
+                            "왼팔 → C4 감소, 오른팔 → C3 감소가 기대 패턴.")
+        wl.addWidget(self.lb_erd)
+        self.tabs.addTab(w, "ERD · PSD 분석")
+
+        w = QWidget()
+        wl = QHBoxLayout(w)
+        self.res_text = QTextBrowser()
+        self.res_text.setHtml("<span style='color:#8b93a7'>아직 학습 전</span>")
+        self.sc_plot = pg.PlotWidget(title="trial별 평균 특징")
+        self.sc_plot.addLegend()
+        wl.addWidget(self.res_text, 1)
+        wl.addWidget(self.sc_plot, 1)
+        self.tabs.addTab(w, "학습 결과")
+
+        w = QWidget()
+        wl = QVBoxLayout(w)
+        wl.addWidget(_help("같은 녹화 데이터에 전처리 조합만 바꿔 5-fold 교차검증 (fold 분할 고정)."))
+        self.cmp_table = QTableWidget(0, 5)
+        self.cmp_table.setHorizontalHeaderLabels(["조합", "CV 정확도", "창 단위", "사용 trial", "설정"])
+        self.cmp_table.horizontalHeader().setStretchLastSection(True)
+        self.cmp_table.verticalHeader().setVisible(False)
+        wl.addWidget(self.cmp_table)
+        self.tabs.addTab(w, "전처리 비교")
+
+        self.log_box = QPlainTextEdit()
+        self.log_box.setReadOnly(True)
+        self.log_box.setStyleSheet("font-family:Consolas,Menlo,monospace;font-size:11px;color:#8b93a7;")
+        self.tabs.addTab(self.log_box, "로그")
+
+        root.addWidget(right)
+        root.setSizes([430, 1070])
+
+        # signals
+        self.cb_src.currentIndexChanged.connect(self._update_ui)
+        self.btn_refresh.clicked.connect(self._refresh_ports)
+        self.btn_conn.clicked.connect(self._toggle_connect)
+        self.btn_save.clicked.connect(self._save)
+        self.btn_load.clicked.connect(self._load)
+        self.btn_clear.clicked.connect(self._clear)
+        self.btn_calib.clicked.connect(lambda: self._start_paradigm("calib"))
+        self.btn_test.clicked.connect(lambda: self._start_paradigm("test"))
+        self.btn_stop.clicked.connect(self._abort)
+        self.btn_train.clicked.connect(self._train)
+        self.btn_cmp.clicked.connect(self._compare)
+        self.btn_online.clicked.connect(self._toggle_online)
+        self.btn_erd.clicked.connect(self._erd)
+        for wdg in (*self.ch_boxes, self.ck_hp, self.ck_notch, self.ck_bp, self.ck_art):
+            wdg.toggled.connect(self._settings_changed)
+        for wdg in (self.sp_hp, self.sp_lo, self.sp_hi, self.sp_art, self.sp_win, self.sp_lam):
+            wdg.valueChanged.connect(self._settings_changed)
+        for wdg in (self.cb_notch, self.cb_spatial, self.cb_feat):
+            wdg.currentIndexChanged.connect(self._settings_changed)
+        self.le_bands.editingFinished.connect(self._settings_changed)
+        self._refresh_ports()
+
+    # ================================================================= helpers
+    def log(self, msg: str) -> None:
+        self.log_box.appendPlainText(f"[{time.strftime('%H:%M:%S')}] {msg}")
+
+    def cfg(self) -> PipelineConfig:
+        return PipelineConfig(
+            chans=tuple(i for i, cb in enumerate(self.ch_boxes) if cb.isChecked()),
+            hp=self.ck_hp.isChecked(), hp_freq=self.sp_hp.value(),
+            notch=self.ck_notch.isChecked(), notch_freq=60.0 if self.cb_notch.currentIndex() == 0 else 50.0,
+            spatial=self.cb_spatial.currentData(),
+            bandpass=self.ck_bp.isChecked(), bp_lo=self.sp_lo.value(), bp_hi=self.sp_hi.value(),
+            artifact=self.ck_art.isChecked(), art_thr=self.sp_art.value(),
+            feature=self.cb_feat.currentData(), bands=parse_bands(self.le_bands.text()),
+            win=self.sp_win.value(), shrinkage=self.sp_lam.value())
+
+    def connected(self) -> bool:
+        return self.source is not None and self.source.is_alive()
+
+    def _stim(self, main: str, sub: str = "", color: str = "#e7e9ef"):
+        self.lb_stim.setText(main)
+        self.lb_stim.setStyleSheet(f"color:{color};background:transparent;")
+        self.lb_stim_sub.setText(sub)
+
+    def _set_cue(self, cue: str):
+        if self.source is not None:
+            self.source.cue = cue
+
+    def _err(self, msg: str):
+        self.log("오류: " + msg)
+        QMessageBox.warning(self, "알림", msg)
+
+    # ================================================================= acquisition
+    def _refresh_ports(self):
+        self.cb_port.clear()
+        try:
+            ports = list_serial_ports()
+        except Exception as e:  # noqa: BLE001
+            ports = []
+            self.log(f"포트 목록 오류: {e}")
+        for dev, desc in ports:
+            self.cb_port.addItem(f"{dev}  {desc}", dev)
+        if not ports:
+            self.cb_port.addItem("(시리얼 포트 없음)", None)
+
+    def _toggle_connect(self):
+        if self.connected():
+            self._disconnect()
+            return
+        if self.cb_src.currentIndex() == 0:
+            port = self.cb_port.currentData()
+            if not port:
+                self._err("Unicorn 포트를 선택하세요. (Bluetooth 페어링 후 ↻)")
+                return
+            self.source = UnicornSerial(port)
+            self.log(f"{port} 연결 시도 · 수집 시작 명령 전송")
+        else:
+            self.source = Simulator()
+            self.log("시뮬레이터 시작: DC·드리프트, 60 Hz, 공통잡음, 후두엽 α, 깜빡임, 스파이크 · 왼팔 → C4 ERD, 오른팔 → C3 ERD")
+        self._rebuild_disp()
+        self._rebuild_online()
+        self.source.start()
+        self._update_ui()
+
+    def _disconnect(self):
+        if self.source is not None:
+            self.source.stop()
+            self.source.join(timeout=1.0)
+        self.source = None
+        if self.mode in ("online", "test", "calib"):
+            self._abort()
+            self.mode = "idle"
+        self.log("연결 해제 (녹화 데이터는 유지)")
+        self._update_ui()
+
+    def _drain(self):
+        src = self.source
+        if src is None:
+            return
+        chunks = []
+        while True:
+            try:
+                chunks.append(src.queue.get_nowait())
+            except queue.Empty:
+                break
+        if chunks:
+            x = np.concatenate(chunks)
+            self.rec.append(x)
+            self.rate_count += len(x)
+            if self.disp:
+                c = list(self.disp["cfg"].chans)
+                P = self.disp["pl"].process(x)
+                self.disp["raw"].push(x[:, c])
+                self.disp["clean"].push(P.clean)
+                self.disp["proc"].push(P.proc)
+            if self.online:
+                P = self.online["pl"].process(x)
+                o = self.online
+                o["clean"].push(P.clean)
+                o["proc"].push(P.proc)
+                for r, fb in zip(o["fb"], P.fb):
+                    r.push(fb)
+                o["filled"] += len(x)
+        if src.error:
+            err = src.error
+            src.error = None
+            self._disconnect()
+            self._err(err)
+        elif not src.is_alive():
+            self._disconnect()
+
+    def _rebuild_disp(self):
+        cfg = self.cfg()
+        if not cfg.chans:
+            self.disp = None
+            return
+        nc, n = len(cfg.chans), 5 * FS
+        self.disp = {"cfg": cfg, "pl": Pipeline(cfg), "raw": Ring(n, nc), "clean": Ring(n, nc), "proc": Ring(n, nc)}
+        self.sig_view.clear()
+        self.sig_plots, self.sig_curves, self.sig_art = [], [], []
+        for k, c in enumerate(cfg.chans):
+            p = self.sig_view.addPlot(row=k, col=0)
+            p.setMouseEnabled(False, False)
+            p.hideAxis("bottom") if k < nc - 1 else p.setLabel("bottom", "s")
+            p.setLabel("left", CH_NAMES[c])
+            art = pg.BarGraphItem(x=[], height=[], width=1 / FS, brush=(245, 185, 66, 40), pen=None)
+            p.addItem(art)
+            curve = p.plot(pen=pg.mkPen(TRACE_COLORS[k % 8], width=1))
+            self.sig_plots.append(p)
+            self.sig_curves.append(curve)
+            self.sig_art.append(art)
+
+    def _rebuild_online(self):
+        m = self.model
+        if m is None:
+            self.online = None
+            return
+        W, nc = round(m.cfg.win * FS), len(m.cfg.chans)
+        self.online = {"pl": Pipeline(m.cfg), "W": W, "clean": Ring(W, nc), "proc": Ring(W, nc),
+                       "fb": [Ring(W, nc) for _ in m.cfg.bands] if m.cfg.feature == "bandpower" else [], "filled": 0}
+
+    def _settings_changed(self, *_):
+        self._rebuild_disp()
+        if self.model is not None:
+            self.log("설정 변경: 실시간 디코딩은 학습 당시 설정으로 계속 동작합니다. 바뀐 설정을 쓰려면 다시 학습하세요.")
+        self._update_ui()
+
+    # ================================================================= drawing
+    def _draw_signal(self):
+        if self.tabs.currentIndex() != 0 or not self.disp:
+            return
+        stage = self.cb_stage.currentData()
+        lim_sel = self.cb_scale.currentData()
+        cfg = self.disp["cfg"]
+        N = 5 * FS
+        data = self.disp[stage].last(N)
+        if len(data) < 2:
+            return
+        if stage == "raw":
+            data = data - data.mean(axis=0)
+        cl = self.disp["clean"].last(N)
+        t = (np.arange(len(data)) - len(data)) / FS
+        for k in range(len(cfg.chans)):
+            y = data[:, k]
+            rms = float(np.sqrt(np.mean(y ** 2)))
+            lim = lim_sel or max(4 * rms, 5)
+            self.sig_curves[k].setData(t, np.clip(y, -lim, lim))
+            self.sig_plots[k].setYRange(-lim, lim, padding=0)
+            self.sig_plots[k].setXRange(-5, 0, padding=0)
+            self.sig_plots[k].setTitle(f"{CH_NAMES[cfg.chans[k]]}   rms {rms:.1f} μV", size="9pt")
+            if cfg.artifact:
+                bad = np.abs(cl[:, k]) > cfg.art_thr
+                self.sig_art[k].setOpts(x=t[bad], height=np.full(bad.sum(), 2 * lim), y0=-lim, width=1 / FS)
+            else:
+                self.sig_art[k].setOpts(x=[], height=[])
+
+    def _draw_psd(self):
+        if self.tabs.currentIndex() != 1 or not self.disp:
+            return
+        stage = self.cb_stage.currentData()
+        data = self.disp[stage].last(2 * FS)
+        if len(data) < 2 * FS:
+            return
+        self.psd_plot.clear()
+        self.psd_plot.addItem(pg.LinearRegionItem((8, 13), movable=False, brush=(79, 140, 255, 25)))
+        f, p = psd(data, FS)
+        sel = (f >= 1) & (f <= 45)
+        for k, c in enumerate(self.disp["cfg"].chans):
+            self.psd_plot.plot(f[sel], 10 * np.log10(p[sel, k] + 1e-12), pen=pg.mkPen(TRACE_COLORS[k % 8], width=1.5), name=CH_NAMES[c])
+
+    def _status_tick(self):
+        s = self.source
+        txt = f"{self.rate_count} Hz"
+        if s is not None and s.battery is not None:
+            txt += f" · 배터리 {s.battery}%"
+        if s is not None and s.lost:
+            txt += f" · 손실 {s.lost}"
+        ok = self.rate_count > 0.8 * FS
+        self.lb_status["rate"].setText(txt)
+        self.lb_status["rate"].setStyleSheet(
+            f"background:{'#12382a' if ok else '#262b36'};border-radius:9px;padding:3px 10px;color:{'#3ecf8e' if ok else '#8b93a7'};")
+        self.rate_count = 0
+        self.lb_status["dur"].setText(f"녹화 {self.rec.duration:.0f} s")
+
+    # ================================================================= decoding
+    def _decode_tick(self):
+        m, o = self.model, self.online
+        if m is None or o is None or self.mode not in ("online", "test") or o["filled"] < o["W"] + FS:
+            return
+        W = o["W"]
+        P = Processed(o["clean"].last(W), o["proc"].last(W), [r.last(W) for r in o["fb"]])
+        w = window_features(m.cfg, P, 0, W)
+        if w.art:
+            self.lb_prob.setText("⚠ 아티팩트 감지 — 판정 보류")
+            self.prob.set(self.prob_ema, dim=True)
+            return
+        d = m.decision(w)
+        p = 1 / (1 + np.exp(-d))
+        self.prob_ema = 0.7 * self.prob_ema + 0.3 * p
+        self.prob.set(self.prob_ema)
+        self.lb_prob.setText(f"P(오른팔) = {self.prob_ema:.2f}  →  {'왼팔' if self.prob_ema < 0.5 else '오른팔'}")
+        T = self.test_trial
+        if T and self.rec.n - T["onset"] >= round((0.5 + m.cfg.win) * FS):
+            T["dec"].append(d)
+
+    def _toggle_online(self):
+        if self.mode == "online":
+            self.mode = "idle"
+            self._stim("·")
+        else:
+            self.mode = "online"
+            self.prob_ema = 0.5
+            verb = "움직여" if self.cb_task.currentIndex() == 0 else "상상해"
+            self._stim("◎", f"왼팔/오른팔을 자유롭게 {verb} 보세요")
+        self._update_ui()
+
+    # ================================================================= paradigm (generator + QTimer)
+    def _start_paradigm(self, kind: str):
+        n_per = self.sp_ntrial.value() if kind == "calib" else max(5, round(self.sp_ntrial.value() / 2))
+        seq = [0] * n_per + [1] * n_per
+        random.shuffle(seq)
+        self.mode = kind
+        self.test_res = []
+        self._para = self._paradigm(kind, seq)
+        self.log(f"{'캘리브레이션' if kind == 'calib' else '온라인 테스트'} 시작: {len(seq)} trials")
+        self._update_ui()
+        self._para_next()
+
+    def _para_next(self):
+        if self._para is None:
+            return
+        try:
+            ms = next(self._para)
+            QTimer.singleShot(int(ms), self._para_next)
+        except StopIteration:
+            self._para = None
+
+    def _abort(self):
+        if self._para is not None:
+            self._para.close()
+            self._para = None
+        self._set_cue("rest")
+        self.test_trial = None
+        self.lb_prog.setText("")
+        self._stim("·", "중지됨")
+        self.mode = "idle"
+        self._update_ui()
+
+    def _paradigm(self, kind, seq):
+        verb = "움직이세요 (주먹 쥐었다 펴기 반복)" if self.cb_task.currentIndex() == 0 else "움직임을 상상하세요"
+        dur = self.sp_cue.value()
+        for i, lab in enumerate(seq):
+            self.lb_prog.setText(f"{i + 1} / {len(seq)}")
+            self._stim("+", "준비 — 화면 중앙을 보고 몸을 이완하세요")
+            self._set_cue("rest")
+            yield self.sp_fix.value() * 1000
+            onset = self.rec.n
+            self._stim("→" if lab else "←", f"{'오른팔' if lab else '왼팔'}을 {verb}", C_RIGHT if lab else C_LEFT)
+            if self.ck_beep.isChecked():
+                QApplication.beep()
+            self._set_cue("R" if lab else "L")
+            if kind == "test":
+                self.test_trial = {"label": lab, "onset": onset, "dec": []}
+                self.prob_ema = 0.5
+            yield dur * 1000
+            sub = "휴식"
+            if kind == "calib":
+                self.rec.add_trial(onset, lab, dur)
+            else:
+                T, self.test_trial = self.test_trial, None
+                if T and T["dec"]:
+                    pred = int(np.mean(T["dec"]) > 0)
+                    ok = pred == T["label"]
+                    self.test_res.append(ok)
+                    sub = ("✓ 맞음" if ok else "✗ 틀림") + " — 휴식"
+                    self.log(f"test {i + 1}: 정답 {'R' if lab else 'L'} / 예측 {'R' if pred else 'L'} "
+                             f"(누적 {np.mean(self.test_res) * 100:.0f}%)")
+                else:
+                    sub = "판정 불가 (아티팩트) — 휴식"
+            self._set_cue("rest")
+            self._stim("", sub)
+            self._update_ui()
+            r0, r1 = self.sp_r0.value(), max(self.sp_r0.value(), self.sp_r1.value())
+            yield random.uniform(r0, r1) * 1000
+        self.lb_prog.setText("")
+        if kind == "test" and self.test_res:
+            from ..model import chance_level
+            acc = float(np.mean(self.test_res))
+            self._stim(f"{acc * 100:.0f}%", f"온라인 정확도 ({len(self.test_res)} trials · 우연 수준 {chance_level(len(self.test_res)) * 100:.0f}%)")
+            self.log(f"온라인 테스트 종료: {acc * 100:.1f}%")
+        else:
+            self._stim("·", "녹화 완료 — ERD 분석 또는 학습을 진행하세요" if kind == "calib" else "")
+        self.mode = "idle"
+        self._update_ui()
+
+    # ================================================================= training / analysis
+    def _train(self):
+        cfg = self.cfg()
+        try:
+            t0 = time.time()
+            m = train(self.rec, cfg)
+        except Exception as e:  # noqa: BLE001
+            self._err(f"학습 실패: {e}")
+            return
+        self.model = m
+        self._rebuild_online()
+        cv = m.cv
+        names = feature_names(cfg)
+        X = [(t.label, np.mean([m.features(w) for w in t.clean], axis=0)) for t in cv.trials]
+        mL = np.mean([x for l, x in X if l == 0], axis=0)
+        mR = np.mean([x for l, x in X if l == 1], axis=0)
+        lda = m.clf[-1]
+        coef = lda.coef_[0]
+        col = "#3ecf8e" if cv.significant else "#f5b942"
+        rows = "".join(f"<tr><td>{n}</td><td style='color:{C_LEFT}'>{a:.2f}</td><td style='color:{C_RIGHT}'>{b:.2f}</td><td>{w:.2f}</td></tr>"
+                       for n, a, b, w in zip(names, mL, mR, coef))
+        self.res_text.setHtml(f"""
+          <p style='color:#8b93a7'>{cfg.describe()}</p>
+          <p>사용 trial: L {cv.n_left} / R {cv.n_right} <span style='color:#8b93a7'>(전체 {cv.n_total}, 아티팩트 창 {cv.art_frac * 100:.0f}% 제외)</span></p>
+          <p>CV 정확도 <b style='font-size:24px;color:{col}'>{cv.acc * 100:.1f}%</b> &nbsp; 창 단위 {cv.win_acc * 100:.1f}%
+             <span style='color:#8b93a7'>(실시간 판정에 가까운 값)</span></p>
+          <p>우연 수준: {cv.chance * 100:.1f}% 이상이어야 유의 (p&lt;.05, n={cv.n_used})</p>
+          <p>혼동행렬: 실제 L → L {cv.cm[0, 0]} · R {cv.cm[0, 1]} &nbsp;|&nbsp; 실제 R → L {cv.cm[1, 0]} · R {cv.cm[1, 1]}</p>
+          <table cellpadding='4'><tr style='color:#8b93a7'><td>특징</td><td>왼팔 평균</td><td>오른팔 평균</td><td>LDA 가중치(z)</td></tr>{rows}</table>""")
+        a, b = (0, len(cfg.bands)) if cfg.feature == "bandpower" and len(cfg.chans) >= 2 else (0, len(names) - 1)
+        self.sc_plot.clear()
+        self.sc_plot.addLegend()
+        for lab, color, nm in ((0, C_LEFT, "왼팔"), (1, C_RIGHT, "오른팔")):
+            pts = np.array([x for l, x in X if l == lab])
+            self.sc_plot.plot(pts[:, a], pts[:, b], pen=None, symbol="o", symbolBrush=color, symbolPen=None, symbolSize=8, name=nm)
+        self.sc_plot.setLabel("bottom", names[a])
+        self.sc_plot.setLabel("left", names[b])
+        self.tabs.setCurrentIndex(3)
+        self.log(f"학습: {cfg.describe()} → CV {cv.acc * 100:.1f}% (창 {cv.win_acc * 100:.1f}%), {time.time() - t0:.1f}s")
+        self._update_ui()
+
+    def _compare(self):
+        try:
+            self.cfg().validate()
+        except ValueError as e:
+            self._err(str(e))
+            return
+        QApplication.setOverrideCursor(Qt.WaitCursor)
+        try:
+            rows = compare_pipelines(self.rec, self.cfg())
+        finally:
+            QApplication.restoreOverrideCursor()
+        t = self.cmp_table
+        t.setRowCount(len(rows))
+        for i, (name, cfg, r) in enumerate(rows):
+            t.setItem(i, 0, QTableWidgetItem(name))
+            if isinstance(r, str):
+                t.setItem(i, 1, QTableWidgetItem(r))
+                for j in (2, 3, 4):
+                    t.setItem(i, j, QTableWidgetItem(""))
+                continue
+            it = QTableWidgetItem(f"{r.acc * 100:.1f}%")
+            it.setForeground(QColor("#3ecf8e" if r.significant else "#f5b942"))
+            t.setItem(i, 1, it)
+            t.setItem(i, 2, QTableWidgetItem(f"{r.win_acc * 100:.1f}%"))
+            t.setItem(i, 3, QTableWidgetItem(str(r.n_used)))
+            t.setItem(i, 4, QTableWidgetItem(cfg.describe()))
+        t.resizeColumnsToContents()
+        self.tabs.setCurrentIndex(4)
+        self.log(f"전처리 비교 완료 ({len(rows)}개 조합)")
+
+    def _erd(self):
+        if len(self.rec.trials) < 4:
+            self._err("먼저 학습 데이터를 녹화하세요")
+            return
+        cfg = self.cfg()
+        try:
+            cfg.validate()
+            res, excl = erd_analysis(self.rec, cfg, (self.sp_erd_lo.value(), self.sp_erd_hi.value()))
+        except Exception as e:  # noqa: BLE001
+            self._err(f"ERD 분석 실패: {e}")
+            return
+        v = self.erd_view
+        v.clear()
+        for k, r in enumerate(res):
+            p1 = v.addPlot(row=k, col=0, title=f"{CH_NAMES[r.ch]} · 큐 동안 PSD")
+            p1.addLegend(offset=(-10, 5))
+            p1.addItem(pg.LinearRegionItem((self.sp_erd_lo.value(), self.sp_erd_hi.value()), movable=False, brush=(79, 140, 255, 25)))
+            p2 = v.addPlot(row=k, col=1, title=f"{CH_NAMES[r.ch]} · {self.sp_erd_lo.value():g}–{self.sp_erd_hi.value():g} Hz ERD %")
+            p2.addLegend(offset=(-10, 5))
+            p2.addLine(x=0, pen=pg.mkPen("#3a4252", style=Qt.DashLine))
+            p2.addLine(x=min(t.dur for t in self.rec.trials), pen=pg.mkPen("#3a4252", style=Qt.DashLine))
+            p2.addLine(y=0, pen=pg.mkPen("#3a4252", style=Qt.DashLine))
+            for lab, color, nm in ((0, C_LEFT, "왼팔"), (1, C_RIGHT, "오른팔")):
+                if lab in r.psd:
+                    sel = (r.freqs >= 2) & (r.freqs <= 40)
+                    p1.plot(r.freqs[sel], 10 * np.log10(r.psd[lab][sel] + 1e-12), pen=pg.mkPen(color, width=1.5), name=f"{nm} (n={r.n[lab]})")
+                if lab in r.erd:
+                    p2.plot(r.t, r.erd[lab], pen=pg.mkPen(color, width=1.5), name=nm)
+            p1.setLabel("bottom", "Hz")
+            p2.setLabel("bottom", "큐 기준 시간 (s)")
+        self.lb_erd.setText(f"현재 전처리(고역통과·노치·공간필터) 적용 후 계산. 음수 = ERD(파워 감소). "
+                            f"trial 평균 파워를 큐 전 1초 기준선과 비교.{f' 아티팩트로 {excl} trial 제외.' if excl else ''}")
+        self.tabs.setCurrentIndex(2)
+        self.log(f"ERD 분석: {self.sp_erd_lo.value():g}–{self.sp_erd_hi.value():g} Hz")
+
+    # ================================================================= files
+    def _save(self):
+        path, _ = QFileDialog.getSaveFileName(self, "녹화 저장", f"eeg_mi_{time.strftime('%Y%m%d_%H%M%S')}.json",
+                                              "JSON (*.json);;NumPy (*.npz);;CSV (*.csv)")
+        if not path:
+            return
+        self.rec.meta.update({"task": self.cb_task.currentText(), "pipeline": self.cfg().to_dict()})
+        ext = Path(path).suffix.lower()
+        {".npz": self.rec.save_npz, ".csv": self.rec.save_csv}.get(ext, self.rec.save_json)(path)
+        self.log(f"저장: {path} ({self.rec.n} samples, {len(self.rec.trials)} trials)")
+
+    def _load(self):
+        path, _ = QFileDialog.getOpenFileName(self, "녹화 불러오기", "", "Recording (*.json *.npz)")
+        if not path:
+            return
+        if self.connected():
+            self._disconnect()
+        try:
+            self.rec = Recording.load(path, default_dur=self.sp_cue.value())
+        except Exception as e:  # noqa: BLE001
+            self._err(f"불러오기 실패: {e}")
+            return
+        offline_cache.clear()
+        self.model = None
+        self.online = None
+        self._rebuild_disp()
+        self.log(f"불러옴: {Path(path).name} · {self.rec.duration:.0f} s, {len(self.rec.trials)} trials")
+        self._update_ui()
+
+    def _clear(self):
+        if QMessageBox.question(self, "초기화", "녹화된 신호·trial·모델을 모두 지울까요?") != QMessageBox.Yes:
+            return
+        self.rec = Recording()
+        offline_cache.clear()
+        self.model = None
+        self.online = None
+        self._rebuild_disp()
+        self.log("녹화 초기화")
+        self._update_ui()
+
+    # ================================================================= state
+    def _update_ui(self, *_):
+        conn, busy = self.connected(), self.mode != "idle"
+        is_serial = self.cb_src.currentIndex() == 0
+        self.row_port.setVisible(is_serial)
+        self.lb_conn_help.setText(
+            "Bluetooth로 페어링된 Unicorn의 COM 포트를 고르세요 (Windows는 '보내는' 포트). Unicorn Suite는 꺼두세요."
+            if is_serial else "헤드셋 없이 전체 흐름 연습. 실제 EEG의 대표적인 잡음이 섞여 있어요.")
+        self.cb_src.setEnabled(not conn)
+        self.btn_conn.setText("연결 해제" if conn else "연결 · 녹화 시작")
+        self.btn_conn.setEnabled(not busy or self.mode == "online")
+        nL, nR = self.rec.class_counts()
+        enough = len(self.rec.trials) >= 6
+        self.btn_calib.setEnabled(conn and not busy)
+        self.btn_train.setEnabled(not busy and enough)
+        self.btn_cmp.setEnabled(not busy and enough)
+        self.btn_online.setEnabled(conn and self.model is not None and (not busy or self.mode == "online"))
+        self.btn_online.setText("실시간 디코딩 끄기" if self.mode == "online" else "실시간 디코딩 (자유)")
+        self.btn_test.setEnabled(conn and self.model is not None and not busy)
+        self.btn_stop.setEnabled(self.mode in ("calib", "test"))
+        for b in (self.btn_load, self.btn_clear):
+            b.setEnabled(not busy)
+        self.le_bands.setEnabled(self.cb_feat.currentData() == "bandpower")
+        live = self.mode in ("online", "test")
+        self.prob.active = live
+        self.prob.update()
+        if not live:
+            self.lb_prob.setText(" ")
+        st = self.lb_status
+        kind = None if not conn else self.source.kind
+        st["conn"].setText({None: "연결 안 됨", "sim": "시뮬레이터", "unicorn": "Unicorn 연결됨"}[kind])
+        st["trials"].setText(f"trials L{nL} / R{nR}")
+        st["model"].setText(f"모델 ✓ CV {self.model.cv.acc * 100:.0f}%" if self.model else "모델 없음")
+        st["dur"].setText(f"녹화 {self.rec.duration:.0f} s")
+
+    def closeEvent(self, ev):
+        if self.source is not None:
+            self.source.stop()
+        super().closeEvent(ev)
+
+
+def main():
+    import sys
+    app = QApplication(sys.argv)
+    app.setStyleSheet(STYLE)
+    w = MainWindow()
+    w.show()
+    sys.exit(app.exec())

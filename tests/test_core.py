@@ -1,0 +1,110 @@
+import numpy as np
+import pytest
+
+from bci import PipelineConfig, Recording
+from bci.acquisition import EEG_SCALE, START_CMD, UnicornParser, simulate_session
+from bci.features import CSP
+from bci.model import chance_level, cross_validate, train
+from bci.pipeline import Pipeline, bandpass_sos
+
+# example frame from g.tec UnicornBluetoothProtocol
+FRAME = bytes([0xC0, 0x00, 0x0F, 0x00, 0x9F, 0xAF, 0x00, 0x9F, 0xD4, 0x00, 0xA0, 0x40, 0x00, 0x9F, 0x43, 0x00, 0x9F,
+               0x9A, 0x00, 0x9F, 0xE3, 0x00, 0x9F, 0x85, 0x00, 0x9F, 0xBB, 0x2E, 0xF6, 0xE9, 0x02, 0x8D, 0xF2, 0xF3,
+               0xFF, 0xEF, 0xFF, 0x23, 0x00, 0xB0, 0x00, 0x00, 0x00, 0x0D, 0x0A])
+
+
+def frame(counter: int) -> bytes:
+    f = bytearray(FRAME)
+    f[39:43] = counter.to_bytes(4, "little")
+    return bytes(f)
+
+
+@pytest.fixture(scope="module")
+def rec():
+    # seeded -> deterministic; 25 trials/class is enough for stable effects
+    return simulate_session(25, fix=1.5, cue_dur=4.0, rest=(1.0, 1.5), seed=0)
+
+
+def test_unicorn_parser_decodes_example_and_resyncs():
+    p = UnicornParser()
+    data = b"\x00\x00\x00\x12" + frame(0) + frame(1) + frame(5)       # ack + garbage + gap of 3
+    rows = np.vstack([p.feed(data[:20]), p.feed(data[20:])])            # split across reads
+    assert rows.shape == (3, 8)
+    assert rows[0, 0] == pytest.approx(0x009FAF * EEG_SCALE)            # 3654.87 uV
+    assert rows[0, 0] == pytest.approx(3654.87, abs=0.01)
+    assert p.battery == 100 and p.lost == 3
+    assert START_CMD == bytes([0x61, 0x7C, 0x87])
+
+
+def test_chunked_equals_offline():
+    rng = np.random.default_rng(0)
+    x = rng.normal(size=(2000, 8)) * 10 + 1000
+    cfg = PipelineConfig(chans=(1, 2, 3))
+    full = Pipeline(cfg).process(x)
+    pl = Pipeline(cfg)
+    parts = [pl.process(x[i:i + 37]) for i in range(0, len(x), 37)]
+    np.testing.assert_allclose(np.vstack([q.proc for q in parts]), full.proc, atol=1e-9)
+    np.testing.assert_allclose(np.vstack([q.fb[0] for q in parts]), full.fb[0], atol=1e-9)
+
+
+def test_filters():
+    from scipy.signal import sosfreqz
+    w, h = sosfreqz(bandpass_sos(8, 30), worN=[3, 10, 20, 50], fs=250)
+    g = np.abs(h)
+    assert g[1] > 0.9 and g[2] > 0.9 and g[0] < 0.05 and g[3] < 0.05
+    t = np.arange(5000) / 250
+    x = np.tile(np.sin(2 * np.pi * 60 * t)[:, None], (1, 8)) * 50
+    out = Pipeline(PipelineConfig(spatial="none", bandpass=False)).process(x).clean
+    assert np.abs(out[-1000:]).max() < 1.0                              # 60 Hz notch
+
+
+def test_csp_separates_classes():
+    c0, c1 = np.array([[1, 0.2], [0.2, 4]]), np.array([[4, 0.2], [0.2, 1]])
+    csp = CSP(1).fit([c0, c0, c1, c1], np.array([0, 0, 1, 1]))
+    f0, f1 = csp.transform(c0), csp.transform(c1)
+    assert f1[0] > f0[0] and f0[1] > f1[1]
+
+
+def test_chance_level():
+    assert chance_level(20) == pytest.approx(0.75)
+    assert chance_level(40) == pytest.approx(0.65)
+
+
+@pytest.mark.parametrize("feature", ["bandpower", "logvar", "csp"])
+def test_cv_above_chance_on_simulated(rec, feature):
+    cv = cross_validate(rec, PipelineConfig(feature=feature))
+    assert cv.n_used == 50
+    assert cv.acc >= cv.chance          # significantly above 50 %
+
+
+def test_unpreprocessed_is_worse(rec):
+    raw = cross_validate(rec, PipelineConfig(hp=False, notch=False, spatial="none", bandpass=False, artifact=False, feature="logvar"))
+    good = cross_validate(rec, PipelineConfig())
+    assert good.acc > raw.acc + 0.1
+
+
+def test_model_online_decision_matches_sign(rec):
+    m = train(rec, PipelineConfig())
+    assert m.cv is not None
+    from bci.model import build_dataset
+    T = build_dataset(rec, m.cfg)
+    d_left = np.mean([m.decision(w) for t in T if t.label == 0 for w in t.clean])
+    d_right = np.mean([m.decision(w) for t in T if t.label == 1 for w in t.clean])
+    assert d_right > 0 > d_left
+
+
+def test_save_load_roundtrip(tmp_path, rec):
+    for ext in ("json", "npz"):
+        p = tmp_path / f"r.{ext}"
+        (rec.save_json if ext == "json" else rec.save_npz)(p)
+        r2 = Recording.load(p)
+        assert r2.n == rec.n and len(r2.trials) == len(rec.trials)
+        np.testing.assert_allclose(r2.data, rec.data, atol=0.01)
+    rec.save_csv(tmp_path / "r.csv")
+    assert (tmp_path / "r.csv").read_text().startswith("sample,time_s,Fz")
+
+
+def test_loads_html_version_file():
+    from pathlib import Path
+    r = Recording.load(Path(__file__).parents[1] / "sample_data" / "sample_simulated_32trials.json")
+    assert len(r.trials) == 32 and r.data.shape[1] == 8

@@ -1,0 +1,4 @@
+-r requirements.txt
+pytest>=8
+pyinstaller>=6.6
+matplotlib>=3.8   # scripts/analyze_offline.py --plot

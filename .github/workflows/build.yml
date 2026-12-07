@@ -1,0 +1,67 @@
+name: test-and-build
+
+on:
+  push:
+    branches: [main]
+    tags: ["v*"]
+  pull_request:
+  workflow_dispatch:
+
+jobs:
+  test:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with: { python-version: "3.12", cache: pip }
+      - run: pip install -r requirements-dev.txt
+      - run: python -m pytest -q
+
+  windows-exe:
+    needs: test
+    runs-on: windows-latest
+    permissions:
+      contents: write
+    env:
+      QT_QPA_PLATFORM: offscreen
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with: { python-version: "3.12", cache: pip }
+      - run: pip install -r requirements-dev.txt
+      - name: Check tag matches version
+        if: startsWith(github.ref, 'refs/tags/v')
+        run: python scripts/build_code_zip.py --check-tag ${{ github.ref_name }} --out dist
+      - name: Build exe
+        run: pyinstaller bci_mi.spec --noconfirm
+      - name: Self-test the built exe
+        shell: pwsh
+        run: |
+          $p = Start-Process -FilePath dist\BCI_MI\BCI_MI.exe -ArgumentList '--selftest' -Wait -PassThru -NoNewWindow
+          if ($p.ExitCode -ne 0) { Write-Error "selftest failed ($($p.ExitCode))"; exit 1 }
+      - name: Test code-update loading in the built exe
+        shell: pwsh
+        run: |
+          python scripts/build_code_zip.py --stage-test 99.0.0
+          $p = Start-Process -FilePath dist\BCI_MI\BCI_MI.exe -ArgumentList '--check-update-load' -Wait -PassThru -NoNewWindow
+          Remove-Item -Recurse -Force "$env:LOCALAPPDATA\BCI_MI"
+          if ($p.ExitCode -ne 0) { Write-Error "exe did not load the staged code update"; exit 1 }
+      - name: Build code-update zip
+        run: python scripts/build_code_zip.py --out dist
+      - name: Zip exe
+        shell: pwsh
+        run: Compress-Archive -Path dist\BCI_MI\* -DestinationPath BCI_MI-windows.zip
+      - uses: actions/upload-artifact@v4
+        with:
+          name: BCI_MI-windows
+          path: BCI_MI-windows.zip
+          retention-days: 30
+      - name: Release (on tag v*)
+        if: startsWith(github.ref, 'refs/tags/v')
+        uses: softprops/action-gh-release@v2
+        with:
+          files: |
+            BCI_MI-windows.zip
+            dist/bci-code-r*.zip
+            dist/bci-code-r*.zip.sha256
+          generate_release_notes: true
