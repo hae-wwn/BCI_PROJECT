@@ -21,7 +21,7 @@ class PipelineConfig:
     bp_lo: float = 8.0
     bp_hi: float = 30.0
     artifact: bool = True
-    art_thr: float = 80.0                    # uV, applied to the "clean" signal
+    art_thr: float = 150.0                   # uV, detrended 1–40 Hz signal
     feature: str = "bandpower"               # bandpower | logvar | csp
     bands: tuple[tuple[float, float], ...] = ((8.0, 13.0), (13.0, 30.0))
     win: float = 1.0                         # s, analysis window

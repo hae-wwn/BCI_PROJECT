@@ -18,7 +18,7 @@ import time
 
 import numpy as np
 
-from .constants import FS, N_EEG
+from .constants import FS, LEFT, N_EEG, REST, RIGHT
 
 START_CMD = bytes([0x61, 0x7C, 0x87])
 STOP_CMD = bytes([0x63, 0x5C, 0xC5])
@@ -233,22 +233,25 @@ class Simulator(Source):
 
 
 def simulate_session(n_per_class: int = 20, fix: float = 2.0, cue_dur: float = 4.0, rest=(2.0, 3.0),
-                     fs: float = FS, seed: int = 0):
+                     fs: float = FS, seed: int = 0, baseline: float = 20.0):
     """Generate an offline calibration recording (no real-time wait). Useful for tests/demos."""
     from .recording import Recording
     rng = np.random.default_rng(seed)
     core = SimulatorCore(fs, seed)
     rec = Recording(fs)
-    labels = rng.permutation([0] * n_per_class + [1] * n_per_class)
+    labels = rng.permutation([LEFT] * n_per_class + [RIGHT] * n_per_class)
 
     def run(cue: str, secs: float):
         rec.append(np.array([core.step(cue) for _ in range(round(secs * fs))]))
 
     run("rest", 3.0)
+    if baseline > 0:
+        rec.add_trial(rec.n, REST, baseline)
+        run("rest", baseline)
     for lab in labels:
         run("rest", fix)
         rec.add_trial(rec.n, int(lab), cue_dur)
-        run("R" if lab else "L", cue_dur)
+        run("R" if lab == RIGHT else "L", cue_dur)
         run("rest", rng.uniform(*rest))
     rec.meta = {"source": "simulate_session", "seed": seed}
     return rec

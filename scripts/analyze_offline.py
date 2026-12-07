@@ -46,7 +46,7 @@ def main(argv=None):
     p.add_argument("--no-bp", action="store_true")
     p.add_argument("--bp", type=float, nargs=2, default=[8.0, 30.0])
     p.add_argument("--no-art", action="store_true")
-    p.add_argument("--art-thr", type=float, default=80.0)
+    p.add_argument("--art-thr", type=float, default=150.0)
     p.add_argument("--feature", default="bandpower", choices=["bandpower", "logvar", "csp"])
     p.add_argument("--bands", default="8-13, 13-30")
     p.add_argument("--win", type=float, default=1.0)
@@ -71,7 +71,7 @@ def main(argv=None):
         p.error("file or --simulate is required")
 
     nl, nr = rec.class_counts()
-    print(f"recording: {rec.duration:.0f} s @ {rec.fs:g} Hz, trials L{nl} / R{nr}")
+    print(f"recording: {rec.duration:.0f} s @ {rec.fs:g} Hz, trials L{nl} / R{nr}, baseline {rec.rest_seconds:.0f} s")
     cfg = build_cfg(a)
     print("pipeline :", cfg.describe())
 
@@ -99,7 +99,7 @@ def main(argv=None):
         res, excl = erd_analysis(rec, cfg, tuple(a.erd_band))
         print(f"\nERD {a.erd_band[0]:g}–{a.erd_band[1]:g} Hz, mean over 0.5 s – cue end (excluded {excl} trials)")
         for r in res:
-            dur = min(t.dur for t in rec.trials)
+            dur = min(t.dur for t in rec.task_trials)
             sel = (r.t >= 0.5) & (r.t <= dur)
             vals = {("L" if k == 0 else "R"): f"{float(np.mean(v[sel])):+.1f}%" for k, v in r.erd.items()}
             print(f"   {CH_NAMES[r.ch]:4s} {vals}")

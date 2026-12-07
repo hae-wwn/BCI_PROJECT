@@ -23,7 +23,7 @@ from .. import __version__, updater
 from ..acquisition import Simulator, UnicornSerial, list_serial_ports
 from ..analysis import erd_analysis, psd
 from ..config import FEATURES, SPATIAL_FILTERS, PipelineConfig, parse_bands
-from ..constants import CH_NAMES, FS
+from ..constants import CH_NAMES, FS, LEFT, REST, RIGHT
 from ..features import feature_names, window_features
 from ..model import compare_pipelines, train
 from ..pipeline import Pipeline, Processed, offline_cache
@@ -344,7 +344,7 @@ class MainWindow(QMainWindow):
         self.ck_art = QCheckBox("아티팩트 제외")
         self.ck_art.setChecked(True)
         self.ck_art.setToolTip("창 안에서 추세를 뺀 진폭이 기준을 넘으면(깜빡임·움직임·전극 튐) 학습·판정에서 제외")
-        self.sp_art = _dspin(80, 10, 1000, 10, 0)
+        self.sp_art = _dspin(150, 10, 1000, 10, 0)
         self.sp_art.setSuffix(" μV")
         f.addRow(self.ck_art, self.sp_art)
         sv.addWidget(g)
@@ -373,6 +373,10 @@ class MainWindow(QMainWindow):
         self.cb_task = QComboBox()
         self.cb_task.addItems(["실제 움직임", "움직임 상상 (MI)"])
         f.addRow("과제", self.cb_task)
+        self.sp_base = _ispin(60, 0, 300)
+        self.sp_base.setSuffix(" s")
+        self.sp_base.setToolTip("캘리브레이션 시작 전 가만히 있는 기준선 녹화 (label 0). 0이면 생략")
+        f.addRow("기준선", self.sp_base)
         self.sp_ntrial = _ispin(20, 4, 100)
         f.addRow("클래스당 trial", self.sp_ntrial)
         self.sp_fix = _dspin(2.0, 1.0, 10, 0.5)
@@ -669,11 +673,13 @@ class MainWindow(QMainWindow):
                 P = self.disp["pl"].process(x)
                 self.disp["raw"].push(x[:, c])
                 self.disp["clean"].push(P.clean)
+                self.disp["art"].push(P.art)
                 self.disp["proc"].push(P.proc)
             if self.online:
                 P = self.online["pl"].process(x)
                 o = self.online
                 o["clean"].push(P.clean)
+                o["art"].push(P.art)
                 o["proc"].push(P.proc)
                 for r, fb in zip(o["fb"], P.fb):
                     r.push(fb)
@@ -692,7 +698,7 @@ class MainWindow(QMainWindow):
             self.disp = None
             return
         nc, n = len(cfg.chans), 5 * FS
-        self.disp = {"cfg": cfg, "pl": Pipeline(cfg), "raw": Ring(n, nc), "clean": Ring(n, nc), "proc": Ring(n, nc)}
+        self.disp = {"cfg": cfg, "pl": Pipeline(cfg), "raw": Ring(n, nc), "clean": Ring(n, nc), "proc": Ring(n, nc), "art": Ring(n, nc)}
         self.sig_view.clear()
         self.sig_plots, self.sig_curves, self.sig_art = [], [], []
         for k, c in enumerate(cfg.chans):
@@ -713,7 +719,7 @@ class MainWindow(QMainWindow):
             self.online = None
             return
         W, nc = round(m.cfg.win * FS), len(m.cfg.chans)
-        self.online = {"pl": Pipeline(m.cfg), "W": W, "clean": Ring(W, nc), "proc": Ring(W, nc),
+        self.online = {"pl": Pipeline(m.cfg), "W": W, "clean": Ring(W, nc), "proc": Ring(W, nc), "art": Ring(W, nc),
                        "fb": [Ring(W, nc) for _ in m.cfg.bands] if m.cfg.feature == "bandpower" else [], "filled": 0}
 
     def _settings_changed(self, *_):
@@ -735,7 +741,7 @@ class MainWindow(QMainWindow):
             return
         if stage == "raw":
             data = data - data.mean(axis=0)
-        cl = self.disp["clean"].last(N)
+        cl = self.disp["art"].last(N)
         t = (np.arange(len(data)) - len(data)) / FS
         for k in range(len(cfg.chans)):
             y = data[:, k]
@@ -798,7 +804,7 @@ class MainWindow(QMainWindow):
             lb.setText(f"{m.name} {m.rms:.0f}")
             lb.setStyleSheet(self._qstyle(m.level))
             lb.setToolTip(f"{m.name}: {LEVEL_NAME[m.level]} — {m.reason()}\n"
-                          f"8–30 Hz rms {m.rms:.1f} μV · 전원 잡음 {m.line:.1f} μV · 최대 튐 {m.jump:.0f} μV")
+                          f"8–30 Hz rms {m.rms:.1f} μV · 전원 잡음 {m.line:.0f} μV (채널 중앙값의 {m.line_rel:.1f}배) · 40 Hz 이하 최대 진폭 {m.peak:.0f} μV")
         sel = [m for m in q if m.ch in self.cfg().chans]
         bad = [m.name for m in sel if m.level == BAD]
         warn = [m.name for m in sel if m.level == WARN]
@@ -821,7 +827,7 @@ class MainWindow(QMainWindow):
         if m is None or o is None or self.mode not in ("online", "test") or o["filled"] < o["W"] + FS:
             return
         W = o["W"]
-        P = Processed(o["clean"].last(W), o["proc"].last(W), [r.last(W) for r in o["fb"]])
+        P = Processed(o["clean"].last(W), o["proc"].last(W), [r.last(W) for r in o["fb"]], o["art"].last(W))
         w = window_features(m.cfg, P, 0, W)
         if w.art:
             self.lb_prob.setText("⚠ 아티팩트 감지 — 판정 보류")
@@ -882,6 +888,17 @@ class MainWindow(QMainWindow):
     def _paradigm(self, kind, seq):
         verb = "움직이세요 (주먹 쥐었다 펴기 반복)" if self.cb_task.currentIndex() == 0 else "움직임을 상상하세요"
         dur = self.sp_cue.value()
+        base = self.sp_base.value() if kind == "calib" else 0
+        if base > 0:                                   # baseline: label 0 (rest)
+            self._set_cue("rest")
+            onset = self.rec.n
+            steps = int(base)
+            for k in range(steps):
+                self.lb_prog.setText(f"기준선 {steps - k}s")
+                self._stim("+", "기준선 — 화면 중앙 + 를 보며 편하게 가만히 있으세요")
+                yield 1000
+            self.rec.add_trial(onset, REST, float(steps))
+            self.log(f"기준선 {steps}s 녹화 (label 0)")
         for i, lab in enumerate(seq):
             self.lb_prog.setText(f"{i + 1} / {len(seq)}")
             self._stim("+", "준비 — 화면 중앙을 보고 몸을 이완하세요")
@@ -898,7 +915,7 @@ class MainWindow(QMainWindow):
             yield dur * 1000
             sub = "휴식"
             if kind == "calib":
-                self.rec.add_trial(onset, lab, dur)
+                self.rec.add_trial(onset, RIGHT if lab else LEFT, dur)
             else:
                 T, self.test_trial = self.test_trial, None
                 if T and T["dec"]:
@@ -1004,7 +1021,7 @@ class MainWindow(QMainWindow):
         self.log(f"전처리 비교 완료 ({len(rows)}개 조합)")
 
     def _erd(self):
-        if len(self.rec.trials) < 4:
+        if len(self.rec.task_trials) < 4:
             self._err("먼저 학습 데이터를 녹화하세요")
             return
         cfg = self.cfg()
@@ -1023,7 +1040,7 @@ class MainWindow(QMainWindow):
             p2 = v.addPlot(row=k, col=1, title=f"{CH_NAMES[r.ch]} · {self.sp_erd_lo.value():g}–{self.sp_erd_hi.value():g} Hz ERD %")
             p2.addLegend(offset=(-10, 5))
             p2.addLine(x=0, pen=pg.mkPen("#3a4252", style=Qt.DashLine))
-            p2.addLine(x=min(t.dur for t in self.rec.trials), pen=pg.mkPen("#3a4252", style=Qt.DashLine))
+            p2.addLine(x=min(t.dur for t in self.rec.task_trials), pen=pg.mkPen("#3a4252", style=Qt.DashLine))
             p2.addLine(y=0, pen=pg.mkPen("#3a4252", style=Qt.DashLine))
             for lab, color, nm in ((0, C_LEFT, "왼팔"), (1, C_RIGHT, "오른팔")):
                 if lab in r.psd:
@@ -1145,7 +1162,7 @@ class MainWindow(QMainWindow):
         self.btn_conn.setText("연결 해제" if conn else "연결 · 녹화 시작")
         self.btn_conn.setEnabled(not busy or self.mode == "online")
         nL, nR = self.rec.class_counts()
-        enough = len(self.rec.trials) >= 6
+        enough = len(self.rec.task_trials) >= 6
         self.btn_calib.setEnabled(conn and not busy)
         self.btn_train.setEnabled(not busy and enough)
         self.btn_cmp.setEnabled(not busy and enough)
@@ -1165,7 +1182,8 @@ class MainWindow(QMainWindow):
         st = self.lb_status
         kind = None if not conn else self.source.kind
         st["conn"].setText({None: "연결 안 됨", "sim": "시뮬레이터", "unicorn": "Unicorn 연결됨"}[kind])
-        st["trials"].setText(f"trials L{nL} / R{nR}")
+        rest = self.rec.rest_seconds
+        st["trials"].setText(f"trials L{nL} / R{nR}" + (f" · 기준선 {rest:.0f}s" if rest else ""))
         st["model"].setText(f"모델 ✓ CV {self.model.cv.acc * 100:.0f}%" if self.model else "모델 없음")
         st["dur"].setText(f"녹화 {self.rec.duration:.0f} s")
 

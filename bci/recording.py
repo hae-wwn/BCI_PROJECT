@@ -8,7 +8,7 @@ from pathlib import Path
 
 import numpy as np
 
-from .constants import CH_NAMES, FS, N_EEG
+from .constants import CH_NAMES, FS, LABEL_SCHEME, LEFT, N_EEG, REST, RIGHT
 
 _uid = itertools.count(1)
 
@@ -16,8 +16,13 @@ _uid = itertools.count(1)
 @dataclass
 class Trial:
     onset: int        # sample index of cue onset
-    label: int        # 0 = left arm, 1 = right arm
+    label: int        # 0 = rest (baseline), 1 = left, 2 = right
     dur: float        # cue duration (s)
+
+    @property
+    def cls(self) -> int | None:
+        """Binary class for the left/right decoder (0 = left, 1 = right); None for rest."""
+        return {LEFT: 0, RIGHT: 1}.get(self.label)
 
 
 class Recording:
@@ -55,8 +60,16 @@ class Recording:
         self.trials.append(Trial(int(onset), int(label), float(dur)))
 
     def class_counts(self) -> tuple[int, int]:
-        n_left = sum(t.label == 0 for t in self.trials)
-        return n_left, len(self.trials) - n_left
+        """(left, right) trial counts."""
+        return sum(t.label == LEFT for t in self.trials), sum(t.label == RIGHT for t in self.trials)
+
+    @property
+    def task_trials(self) -> list[Trial]:
+        return [t for t in self.trials if t.cls is not None]
+
+    @property
+    def rest_seconds(self) -> float:
+        return sum(t.dur for t in self.trials if t.label == REST)
 
     def crop(self, start: int, end: int) -> "Recording":
         """New recording with samples [start, end); trials inside are re-indexed."""
@@ -83,7 +96,7 @@ class Recording:
         {".npz": self.save_npz, ".csv": self.save_csv}.get(ext, self.save_json)(path)
 
     def save_json(self, path: str | Path) -> None:
-        d = {"format": "unicorn-mi-v2", "fs": self.fs, "channels": CH_NAMES, "unit": "uV",
+        d = {"format": "unicorn-mi-v3", "label_scheme": LABEL_SCHEME, "fs": self.fs, "channels": CH_NAMES, "unit": "uV",
              "trials": [asdict(t) for t in self.trials], "meta": self.meta,
              "raw": np.round(self.data.T, 2).tolist()}
         Path(path).write_text(json.dumps(d, separators=(",", ":")), encoding="utf-8")
@@ -91,13 +104,14 @@ class Recording:
     def save_npz(self, path: str | Path) -> None:
         tr = np.array([[t.onset, t.label, t.dur] for t in self.trials]).reshape(-1, 3)
         np.savez_compressed(path, data=self.data.astype(np.float32), fs=self.fs, trials=tr,
-                            channels=np.array(CH_NAMES), meta=np.array(json.dumps(self.meta, ensure_ascii=False)))
+                            channels=np.array(CH_NAMES), meta=np.array(json.dumps(self.meta, ensure_ascii=False)),
+                            label_scheme=np.array(LABEL_SCHEME))
 
     def save_csv(self, path: str | Path) -> None:
-        marker = np.zeros(self.n, dtype=int)
+        marker = np.full(self.n, -1, dtype=int)    # -1 = no event; else label at onset (0 rest, 1 left, 2 right)
         for t in self.trials:
             if t.onset < self.n:
-                marker[t.onset] = t.label + 1          # 1 = left cue onset, 2 = right cue onset
+                marker[t.onset] = t.label
         t_s = np.arange(self.n) / self.fs
         arr = np.column_stack([np.arange(self.n), t_s, self.data, marker])
         header = "sample,time_s," + ",".join(CH_NAMES) + ",marker"
@@ -112,15 +126,17 @@ class Recording:
             z = np.load(path)
             rec = cls(float(z["fs"]))
             rec.append(z["data"])
+            legacy = "label_scheme" not in z.files          # v2: 0 = left, 1 = right
             for onset, label, dur in z["trials"]:
-                rec.add_trial(onset, label, dur)
+                rec.add_trial(onset, int(label) + (1 if legacy else 0), dur)
             if "meta" in z.files:
                 rec.meta = json.loads(str(z["meta"]))
         else:
             d = json.loads(path.read_text(encoding="utf-8"))
             rec = cls(d.get("fs", FS))
             rec.append(np.asarray(d["raw"], dtype=float).T)
+            legacy = "label_scheme" not in d                 # v2 / HTML version: 0 = left, 1 = right
             for t in d.get("trials", []):
-                rec.add_trial(t["onset"], t["label"], t.get("dur", default_dur))
+                rec.add_trial(t["onset"], int(t["label"]) + (1 if legacy else 0), t.get("dur", default_dur))
             rec.meta = d.get("meta", {})
         return rec
