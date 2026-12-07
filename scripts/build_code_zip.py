@@ -49,7 +49,11 @@ def main(argv=None):
     p.add_argument("--check-tag", help="fail if this tag does not match bci.__version__")
     p.add_argument("--stage-test", metavar="VERSION",
                    help="CI: stage a fake code update with this version in the user's updates folder")
+    p.add_argument("--print-version", action="store_true", help="print bci.__version__ and exit")
     a = p.parse_args(argv)
+    if a.print_version:
+        print(read_version())
+        return
     if a.check_tag and a.check_tag.lstrip("v") != read_version():
         sys.exit(f"tag {a.check_tag} != bci.__version__ {read_version()} — bump bci/__init__.py first")
     if a.stage_test:
