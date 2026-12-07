@@ -50,17 +50,20 @@ def feature_names(cfg: PipelineConfig) -> list[str]:
 class CSP:
     """Common Spatial Patterns for two classes (0 = left, 1 = right)."""
 
-    def __init__(self, n_pairs: int = 1):
+    def __init__(self, n_pairs: int = 1, shrink: float = 0.05):
         self.n_pairs = n_pairs
-        self.W: np.ndarray | None = None      # (2m, n_ch), rows are spatial filters
+        self.shrink = shrink                  # covariance shrinkage: keeps CSP stable when channels are
+        self.W: np.ndarray | None = None      # rank-deficient (e.g. CAR) or data are few. Rows = filters
 
     def fit(self, covs: list[np.ndarray], y: np.ndarray) -> "CSP":
         covs = np.array([C / np.trace(C) for C in covs])
         y = np.asarray(y)
         C0, C1 = covs[y == 0].mean(axis=0), covs[y == 1].mean(axis=0)
         n = C0.shape[0]
-        reg = 1e-10 * np.trace(C0 + C1) / n * np.eye(n)
-        vals, vecs = eigh(C1, C0 + C1 + reg)            # ascending: last = max var for class 1 (right)
+        a = self.shrink
+        C0 = (1 - a) * C0 + a * np.trace(C0) / n * np.eye(n)
+        C1 = (1 - a) * C1 + a * np.trace(C1) / n * np.eye(n)
+        vals, vecs = eigh(C1, C0 + C1)                  # ascending: last = max var for class 1 (right)
         order = np.argsort(vals)[::-1]
         m = self.n_pairs
         pick = np.r_[order[:m], order[-m:]]
@@ -69,5 +72,5 @@ class CSP:
         return self
 
     def transform(self, C: np.ndarray) -> np.ndarray:
-        v = np.einsum("ij,jk,ik->i", self.W, C, self.W)
-        return np.log(v / v.sum() + 1e-12)
+        v = np.maximum(np.einsum("ij,jk,ik->i", self.W, C, self.W), 1e-12)
+        return np.log(v / v.sum())
