@@ -77,6 +77,13 @@ def test_cv_above_chance_on_simulated(rec, feature):
     assert cv.acc >= cv.chance          # significantly above 50 %
 
 
+@pytest.mark.parametrize("spatial", ["car", "none", "lap", "cz"])
+def test_csp_all_eight_channels(rec, spatial):
+    # CAR makes the 8-channel covariance rank-deficient; CSP must still work
+    cv = cross_validate(rec, PipelineConfig(chans=tuple(range(8)), spatial=spatial, feature="csp", win=2.0))
+    assert np.isfinite(cv.acc) and cv.acc >= cv.chance
+
+
 def test_unpreprocessed_is_worse(rec):
     raw = cross_validate(rec, PipelineConfig(hp=False, notch=False, spatial="none", bandpass=False, artifact=False, feature="logvar"))
     good = cross_validate(rec, PipelineConfig())
@@ -102,6 +109,22 @@ def test_save_load_roundtrip(tmp_path, rec):
         np.testing.assert_allclose(r2.data, rec.data, atol=0.01)
     rec.save_csv(tmp_path / "r.csv")
     assert (tmp_path / "r.csv").read_text().startswith("sample,time_s,Fz")
+
+
+def test_calibration_export_roundtrip(tmp_path, rec):
+    rec = rec.crop(0, rec.n)                                  # copy: don't mutate the shared fixture
+    rec.append(np.zeros((250 * 60, 8)))                       # idle minute after calibration
+    seg = rec.calibration_segment(pre=5, post=3)
+    assert len(seg.trials) == len(rec.trials) and seg.duration < rec.duration - 55
+    first = rec.trials[0]
+    np.testing.assert_allclose(seg.data[seg.trials[0].onset], rec.data[first.onset])   # cue still aligned
+    seg.meta.update({"subject": "S01", "task": "움직임 상상 (MI)"})
+    seg.save(tmp_path / "share.npz")
+    r2 = Recording.load(tmp_path / "share.npz")
+    assert r2.meta["subject"] == "S01" and r2.class_counts() == seg.class_counts()
+    a = cross_validate(rec, PipelineConfig())
+    b = cross_validate(r2, PipelineConfig())
+    assert abs(a.acc - b.acc) < 0.15                          # same data -> similar result
 
 
 def test_loads_html_version_file():
