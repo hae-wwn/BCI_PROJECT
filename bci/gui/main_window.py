@@ -344,7 +344,7 @@ class MainWindow(QMainWindow):
         self.ck_art = QCheckBox("아티팩트 제외")
         self.ck_art.setChecked(True)
         self.ck_art.setToolTip("창 안에서 추세를 뺀 진폭이 기준을 넘으면(깜빡임·움직임·전극 튐) 학습·판정에서 제외")
-        self.sp_art = _dspin(80, 10, 1000, 10, 0)
+        self.sp_art = _dspin(150, 10, 1000, 10, 0)
         self.sp_art.setSuffix(" μV")
         f.addRow(self.ck_art, self.sp_art)
         sv.addWidget(g)
@@ -669,11 +669,13 @@ class MainWindow(QMainWindow):
                 P = self.disp["pl"].process(x)
                 self.disp["raw"].push(x[:, c])
                 self.disp["clean"].push(P.clean)
+                self.disp["art"].push(P.art)
                 self.disp["proc"].push(P.proc)
             if self.online:
                 P = self.online["pl"].process(x)
                 o = self.online
                 o["clean"].push(P.clean)
+                o["art"].push(P.art)
                 o["proc"].push(P.proc)
                 for r, fb in zip(o["fb"], P.fb):
                     r.push(fb)
@@ -692,7 +694,7 @@ class MainWindow(QMainWindow):
             self.disp = None
             return
         nc, n = len(cfg.chans), 5 * FS
-        self.disp = {"cfg": cfg, "pl": Pipeline(cfg), "raw": Ring(n, nc), "clean": Ring(n, nc), "proc": Ring(n, nc)}
+        self.disp = {"cfg": cfg, "pl": Pipeline(cfg), "raw": Ring(n, nc), "clean": Ring(n, nc), "proc": Ring(n, nc), "art": Ring(n, nc)}
         self.sig_view.clear()
         self.sig_plots, self.sig_curves, self.sig_art = [], [], []
         for k, c in enumerate(cfg.chans):
@@ -713,7 +715,7 @@ class MainWindow(QMainWindow):
             self.online = None
             return
         W, nc = round(m.cfg.win * FS), len(m.cfg.chans)
-        self.online = {"pl": Pipeline(m.cfg), "W": W, "clean": Ring(W, nc), "proc": Ring(W, nc),
+        self.online = {"pl": Pipeline(m.cfg), "W": W, "clean": Ring(W, nc), "proc": Ring(W, nc), "art": Ring(W, nc),
                        "fb": [Ring(W, nc) for _ in m.cfg.bands] if m.cfg.feature == "bandpower" else [], "filled": 0}
 
     def _settings_changed(self, *_):
@@ -735,7 +737,7 @@ class MainWindow(QMainWindow):
             return
         if stage == "raw":
             data = data - data.mean(axis=0)
-        cl = self.disp["clean"].last(N)
+        cl = self.disp["art"].last(N)
         t = (np.arange(len(data)) - len(data)) / FS
         for k in range(len(cfg.chans)):
             y = data[:, k]
@@ -798,7 +800,7 @@ class MainWindow(QMainWindow):
             lb.setText(f"{m.name} {m.rms:.0f}")
             lb.setStyleSheet(self._qstyle(m.level))
             lb.setToolTip(f"{m.name}: {LEVEL_NAME[m.level]} — {m.reason()}\n"
-                          f"8–30 Hz rms {m.rms:.1f} μV · 전원 잡음 {m.line:.1f} μV · 최대 튐 {m.jump:.0f} μV")
+                          f"8–30 Hz rms {m.rms:.1f} μV · 전원 잡음 {m.line:.0f} μV (채널 중앙값의 {m.line_rel:.1f}배) · 40 Hz 이하 최대 진폭 {m.peak:.0f} μV")
         sel = [m for m in q if m.ch in self.cfg().chans]
         bad = [m.name for m in sel if m.level == BAD]
         warn = [m.name for m in sel if m.level == WARN]
@@ -821,7 +823,7 @@ class MainWindow(QMainWindow):
         if m is None or o is None or self.mode not in ("online", "test") or o["filled"] < o["W"] + FS:
             return
         W = o["W"]
-        P = Processed(o["clean"].last(W), o["proc"].last(W), [r.last(W) for r in o["fb"]])
+        P = Processed(o["clean"].last(W), o["proc"].last(W), [r.last(W) for r in o["fb"]], o["art"].last(W))
         w = window_features(m.cfg, P, 0, W)
         if w.art:
             self.lb_prob.setText("⚠ 아티팩트 감지 — 판정 보류")
