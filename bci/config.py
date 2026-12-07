@@ -6,7 +6,8 @@ from dataclasses import asdict, dataclass, replace
 from .constants import CH_NAMES
 
 SPATIAL_FILTERS = {"none": "없음", "car": "CAR", "lap": "Laplacian(근사)", "cz": "Cz 재참조"}
-FEATURES = {"bandpower": "대역별 log-power", "logvar": "log-variance", "csp": "CSP + log-variance"}
+FEATURES = {"bandpower": "대역별 log-power", "relpower": "대역별 log-power (기준선 대비)",
+            "logvar": "log-variance", "csp": "CSP + log-variance"}
 
 
 @dataclass(frozen=True)
@@ -22,7 +23,7 @@ class PipelineConfig:
     bp_hi: float = 30.0
     artifact: bool = True
     art_thr: float = 150.0                   # uV, detrended 1–40 Hz signal
-    feature: str = "bandpower"               # bandpower | logvar | csp
+    feature: str = "bandpower"               # bandpower | relpower | logvar | csp
     bands: tuple[tuple[float, float], ...] = ((8.0, 13.0), (13.0, 30.0))
     win: float = 1.0                         # s, analysis window
     shrinkage: float = 0.1                   # LDA shrinkage
@@ -32,7 +33,7 @@ class PipelineConfig:
             raise ValueError("채널을 하나 이상 선택하세요")
         if self.feature == "csp" and len(self.chans) < 2:
             raise ValueError("CSP는 채널이 2개 이상 필요합니다")
-        if self.feature == "bandpower" and not self.bands:
+        if self.feature in ("bandpower", "relpower") and not self.bands:
             raise ValueError("세부 대역을 하나 이상 지정하세요 (예: 8-13, 13-30)")
         if self.spatial not in SPATIAL_FILTERS:
             raise ValueError(f"unknown spatial filter {self.spatial}")
@@ -64,8 +65,8 @@ class PipelineConfig:
             s.append(f"BP {self.bp_lo:g}–{self.bp_hi:g}")
         if self.artifact:
             s.append(f"art>{self.art_thr:g}μV")
-        if self.feature == "bandpower":
-            s.append("band-power " + ",".join(f"{a:g}–{b:g}" for a, b in self.bands))
+        if self.feature in ("bandpower", "relpower"):
+            s.append(("ERD " if self.feature == "relpower" else "band-power ") + ",".join(f"{a:g}–{b:g}" for a, b in self.bands))
         else:
             s.append({"logvar": "log-var", "csp": "CSP"}[self.feature])
         return " · ".join(s)

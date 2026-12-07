@@ -42,6 +42,7 @@ def window_features(cfg: PipelineConfig, P: Processed, s: int, e: int) -> Window
         return Window(art, cov=seg.T @ seg / len(seg))
     if cfg.feature == "logvar":
         return Window(art, v=_logvar(P.proc[s:e]))
+    # bandpower / relpower (relpower: baseline is subtracted by the caller)
     # bandpower: channel-major order  [ch0-b0, ch0-b1, ch1-b0, ...]
     v = np.stack([_logvar(f[s:e]) for f in P.fb], axis=1).reshape(-1)
     return Window(art, v=v)
@@ -57,7 +58,8 @@ def feature_names(cfg: PipelineConfig) -> list[str]:
         return [f"CSP{i + 1} (R↑)" for i in range(m)] + [f"CSP{2 * m - i} (L↑)" for i in range(m)]
     if cfg.feature == "logvar":
         return [f"{CH_NAMES[c]} log-var" for c in cfg.chans]
-    return [f"{CH_NAMES[c]} {lo:g}–{hi:g}" for c in cfg.chans for lo, hi in cfg.bands]
+    suf = " Δ" if cfg.feature == "relpower" else ""
+    return [f"{CH_NAMES[c]} {lo:g}–{hi:g}{suf}" for c in cfg.chans for lo, hi in cfg.bands]
 
 
 class CSP:
