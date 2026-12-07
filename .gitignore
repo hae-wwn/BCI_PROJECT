@@ -1,0 +1,12 @@
+__pycache__/
+*.py[cod]
+.pytest_cache/
+build/
+dist/
+*.egg-info/
+.venv/
+venv/
+.DS_Store
+# personal recordings (keep real EEG out of git unless intended)
+recordings/
+*.npz

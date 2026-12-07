@@ -1,0 +1,961 @@
+<!DOCTYPE html>
+<html lang="ko">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>Unicorn EEG · 팔 움직임 의도 디코딩 실습</title>
+<style>
+:root{--bg:#0e1014;--panel:#161920;--line:#262b36;--text:#e7e9ef;--mut:#8b93a7;--L:#4f8cff;--R:#ff7a59;--ok:#3ecf8e;--warn:#f5b942;--acc:#2c4f99}
+*{box-sizing:border-box}
+body{margin:0;font-family:-apple-system,"Apple SD Gothic Neo","Malgun Gothic",system-ui,sans-serif;background:var(--bg);color:var(--text);font-size:13px}
+header{display:flex;gap:10px;align-items:center;flex-wrap:wrap;padding:10px 18px;border-bottom:1px solid var(--line);position:sticky;top:0;background:var(--bg);z-index:5}
+h1{font-size:15px;margin:0 10px 0 0;font-weight:650}
+.pill{padding:3px 10px;border-radius:999px;background:var(--line);color:var(--mut);font-size:12px;font-variant-numeric:tabular-nums}
+.pill.on{background:#12382a;color:var(--ok)} .pill.bad{background:#3a2c12;color:var(--warn)}
+main{display:grid;grid-template-columns:330px 1fr;gap:14px;padding:14px 18px;max-width:1500px}
+.side{max-height:calc(100vh - 70px);overflow:auto;padding-right:4px}
+section{background:var(--panel);border:1px solid var(--line);border-radius:10px;padding:12px 13px;margin-bottom:12px}
+h2{font-size:12.5px;margin:0 0 8px;font-weight:650;display:flex;align-items:center;gap:8px}
+h2 .n{display:inline-flex;width:20px;height:20px;border-radius:50%;background:var(--acc);align-items:center;justify-content:center;font-size:11px}
+.help{color:var(--mut);font-size:11.5px;line-height:1.5;margin:4px 0 2px}
+label.f{display:flex;justify-content:space-between;align-items:center;margin:5px 0;gap:8px;color:#c9cdd8}
+input,select{background:var(--bg);color:var(--text);border:1px solid var(--line);border-radius:6px;padding:3px 6px;font-size:12.5px}
+input[type=number]{width:64px} select{max-width:175px}
+input[type=checkbox]{accent-color:#4f8cff}
+.stage{border-left:2px solid var(--line);padding-left:9px;margin:9px 0}
+.stage.on{border-left-color:#4f8cff}
+.stage .t{display:flex;align-items:center;gap:6px;font-weight:600}
+.inl{display:flex;gap:6px;align-items:center;margin-top:4px;color:#c9cdd8}
+.chgrid{display:grid;grid-template-columns:repeat(4,1fr);gap:4px}
+.chgrid label{background:var(--bg);border:1px solid var(--line);border-radius:6px;padding:4px 6px;display:flex;gap:5px;align-items:center;cursor:pointer}
+button{background:#222736;color:var(--text);border:1px solid #2f3546;border-radius:8px;padding:7px 10px;cursor:pointer;font-size:12.5px;width:100%;margin:3px 0}
+button:hover:not(:disabled){background:#2a3043}
+button.primary{background:#284a91;border-color:#3a5fb3}
+button.stop{background:#4a2323;border-color:#6a3030}
+button:disabled{opacity:.35;cursor:default}
+.row{display:flex;gap:6px}
+#stim{height:200px;display:flex;align-items:center;justify-content:center;font-size:110px;font-weight:700;border-radius:10px;background:#0a0c10;position:relative;user-select:none}
+#stimSub{position:absolute;bottom:10px;font-size:14px;color:var(--mut);font-weight:400}
+#stimProg{position:absolute;top:8px;right:12px;font-size:12px;color:var(--mut);font-weight:400}
+.pbar{height:38px;background:#0a0c10;border-radius:8px;position:relative;overflow:hidden;margin-top:6px}
+.pbar .mid{position:absolute;left:50%;top:0;bottom:0;width:1px;background:#3a4050}
+.pbar .fill{position:absolute;top:6px;bottom:6px;border-radius:4px;transition:all .08s linear}
+.pbar .lab{position:absolute;top:10px;font-size:12.5px;color:var(--mut)}
+.tabs{display:flex;gap:4px;margin-bottom:10px;flex-wrap:wrap}
+.tabs button{width:auto;padding:6px 12px;margin:0;background:transparent;border-color:var(--line)}
+.tabs button.act{background:#232a3c;border-color:#3a5fb3}
+.tab{display:none}.tab.act{display:block}
+canvas{width:100%;display:block;border-radius:8px;background:#0a0c10}
+.big{font-size:26px;font-weight:700;font-variant-numeric:tabular-nums}
+.kv{display:grid;grid-template-columns:auto 1fr;gap:5px 14px;font-variant-numeric:tabular-nums;align-items:baseline}
+.L{color:var(--L)} .R{color:var(--R)} .mut{color:var(--mut)}
+table{border-collapse:collapse;width:100%;font-variant-numeric:tabular-nums}
+th,td{border-bottom:1px solid var(--line);padding:6px 8px;text-align:left;font-size:12.5px}
+th{color:var(--mut);font-weight:600}
+#log{font-family:ui-monospace,Menlo,Consolas,monospace;font-size:11px;color:var(--mut);max-height:420px;overflow:auto;white-space:pre-wrap}
+.grid2{display:grid;grid-template-columns:1fr 1fr;gap:10px}
+.cap{font-size:12px;color:var(--mut);margin:4px 0 4px}
+details summary{cursor:pointer;color:#c9cdd8;font-weight:600}
+</style>
+</head>
+<body>
+<header>
+  <h1>Unicorn EEG · 왼팔/오른팔 움직임 의도 디코딩</h1>
+  <span id="pConn" class="pill bad">연결 안 됨</span>
+  <span id="pRate" class="pill">0 Hz</span>
+  <span id="pDur" class="pill">녹화 0 s</span>
+  <span id="pTrials" class="pill">trials L0 / R0</span>
+  <span id="pModel" class="pill">모델 없음</span>
+</header>
+
+<main>
+<div class="side">
+
+  <section>
+    <h2><span class="n">1</span>신호 입력 · 녹화</h2>
+    <label class="f">입력 <select id="srcSel">
+      <option value="serial">Unicorn (Bluetooth 직접)</option>
+      <option value="sim">시뮬레이터 (실습/테스트용)</option></select></label>
+    <button id="bConn" class="primary">연결 · 녹화 시작</button>
+    <div class="help" id="connHelp"></div>
+    <div class="row"><button id="bSave">저장 (JSON)</button><button id="bCSV">CSV 내보내기</button></div>
+    <div class="row"><button id="bLoad">불러오기</button><button id="bClear">녹화 초기화</button></div>
+    <input id="fileIn" type="file" accept=".json" hidden>
+  </section>
+
+  <section>
+    <h2><span class="n">2</span>채널 선택</h2>
+    <div class="chgrid" id="chGrid"></div>
+    <div class="help">운동피질 위 C3(오른팔) · C4(왼팔)가 핵심. Cz를 추가하면 CSP에 도움이 될 수 있어요.</div>
+  </section>
+
+  <section>
+    <h2><span class="n">3</span>전처리 (순서대로 적용)</h2>
+    <div class="stage" id="sHP"><div class="t"><input type="checkbox" id="pHP" checked> 고역통과 (DC·드리프트 제거)</div>
+      <div class="inl">차단 <input type="number" id="pHPf" value="0.5" step="0.1" min="0.1"> Hz</div>
+      <div class="help">Unicorn은 DC 결합이라 수천 μV 오프셋과 느린 드리프트가 있습니다.</div></div>
+    <div class="stage" id="sNotch"><div class="t"><input type="checkbox" id="pNotch" checked> 전원 노치 필터</div>
+      <div class="inl"><select id="pNotchF"><option value="60">60 Hz (한국)</option><option value="50">50 Hz</option></select></div></div>
+    <div class="stage" id="sSp"><div class="t">공간 필터 (재참조)</div>
+      <div class="inl"><select id="pSpatial">
+        <option value="none">없음</option>
+        <option value="car" selected>CAR (8채널 평균 빼기)</option>
+        <option value="lap">근사 Laplacian (− 평균 Fz,Cz,Pz)</option>
+        <option value="cz">Cz 재참조</option></select></div>
+      <div class="help">모든 채널에 공통으로 들어온 성분(후두엽 α 전파, 공통 잡음)을 줄여 국소적인 μ 변화를 드러냅니다.</div></div>
+    <div class="stage" id="sBP"><div class="t"><input type="checkbox" id="pBP" checked> 대역통과 (Butterworth 4차)</div>
+      <div class="inl"><input type="number" id="pBPlo" value="8" step="1" min="0.5"> – <input type="number" id="pBPhi" value="30" step="1" max="100"> Hz</div>
+      <div class="help">움직임 준비·실행 시 μ(8–13)·β(13–30) 리듬이 감소(ERD)합니다.</div></div>
+    <div class="stage" id="sArt"><div class="t"><input type="checkbox" id="pArt" checked> 아티팩트 구간 제외</div>
+      <div class="inl">기준 <input type="number" id="pArtThr" value="80" step="10"> μV 초과 (절댓값)</div>
+      <div class="help">눈 깜빡임, 머리 움직임, 전극 튐을 걸러냅니다 (판정은 고역통과·노치·공간필터 후 신호 기준).</div></div>
+  </section>
+
+  <section>
+    <h2><span class="n">4</span>특징 추출</h2>
+    <label class="f">방식 <select id="pFeat">
+      <option value="bp" selected>대역별 log-power</option>
+      <option value="logvar">log-variance (전처리 후 신호)</option>
+      <option value="csp">CSP + log-variance</option></select></label>
+    <label class="f" id="bandsRow">세부 대역 (Hz) <input id="pBands" value="8-13, 13-30" style="width:120px"></label>
+    <label class="f">분석 창 길이 <span><input type="number" id="pWin" value="1" step="0.25" min="0.5" max="3"> s</span></label>
+    <div class="help" id="featHelp"></div>
+  </section>
+
+  <section>
+    <h2><span class="n">5</span>분류기</h2>
+    <label class="f">Shrinkage LDA λ <input type="number" id="pLam" value="0.1" step="0.05" min="0" max="1"></label>
+    <div class="help">특징 수가 적고 데이터가 적은 BCI에서 표준적인 선형 분류기. 출력은 P(오른팔).</div>
+  </section>
+
+  <section>
+    <details><summary>패러다임 설정</summary>
+      <label class="f">과제 <select id="task"><option value="exec">실제 움직임</option><option value="imag">움직임 상상 (MI)</option></select></label>
+      <label class="f">클래스당 trial <input type="number" id="nTrial" value="20" min="4" max="100"></label>
+      <label class="f">준비(+) (s) <input type="number" id="tFix" value="2" step="0.5" min="1"></label>
+      <label class="f">큐 지속 (s) <input type="number" id="tCue" value="4" step="0.5" min="2"></label>
+      <label class="f">휴식 (s) <span><input type="number" id="tRest0" value="2" step="0.5"> – <input type="number" id="tRest1" value="3" step="0.5"></span></label>
+      <label class="f">큐 소리 <select id="beep"><option value="1">켬</option><option value="0">끔</option></select></label>
+    </details>
+  </section>
+
+  <section>
+    <h2><span class="n">6</span>실행</h2>
+    <button id="bCalib" class="primary">학습 데이터 녹화 (캘리브레이션)</button>
+    <button id="bTrain">학습 + 교차검증</button>
+    <button id="bCmp">전처리 방법 비교</button>
+    <button id="bOnline">실시간 디코딩 (자유)</button>
+    <button id="bTest">온라인 테스트 (큐 + 채점)</button>
+    <button id="bStop" class="stop" disabled>중지</button>
+  </section>
+</div>
+
+<div>
+  <section>
+    <div id="stim"><span id="stimMain">·</span><span id="stimSub">① 연결 후 학습 데이터를 녹화하세요</span><span id="stimProg"></span></div>
+    <div class="pbar" id="pbar"><div class="mid"></div><div class="fill" id="pfill"></div>
+      <span class="lab" style="left:12px">← 왼팔</span><span class="lab" style="right:12px">오른팔 →</span></div>
+    <div class="cap" id="pText">&nbsp;</div>
+  </section>
+
+  <section>
+    <div class="tabs" id="tabs">
+      <button data-t="tSig" class="act">실시간 신호</button>
+      <button data-t="tPsd">스펙트럼</button>
+      <button data-t="tErd">ERD · PSD 분석</button>
+      <button data-t="tRes">학습 결과</button>
+      <button data-t="tCmp">전처리 비교</button>
+      <button data-t="tLog">로그</button>
+    </div>
+
+    <div class="tab act" id="tSig">
+      <div class="row" style="align-items:center;margin-bottom:6px">
+        <span class="mut" style="white-space:nowrap">표시 단계</span>
+        <select id="viewStage" style="max-width:none">
+          <option value="raw">원신호 (창 평균만 제거)</option>
+          <option value="clean">고역통과 · 노치 · 공간필터 후</option>
+          <option value="proc" selected>최종 (대역통과 후)</option></select>
+        <span class="mut" style="white-space:nowrap;margin-left:10px">범위</span>
+        <select id="viewScale"><option value="auto">자동</option><option value="25">±25 μV</option><option value="50">±50 μV</option><option value="100">±100 μV</option><option value="500">±500 μV</option></select>
+      </div>
+      <canvas id="cvSig" height="300"></canvas>
+      <div class="cap">최근 5초 · 아티팩트 기준을 넘는 구간은 노란색 배경으로 표시됩니다.</div>
+    </div>
+
+    <div class="tab" id="tPsd">
+      <canvas id="cvPsd" height="300"></canvas>
+      <div class="cap">최근 2초, Welch PSD (256점, Hann). 선택한 '표시 단계' 신호 기준. 눈을 감으면 α(10 Hz), 손을 움직이면 C3/C4의 μ 피크 감소를 볼 수 있어요.</div>
+    </div>
+
+    <div class="tab" id="tErd">
+      <div class="row" style="align-items:center;margin-bottom:8px">
+        <span class="mut" style="white-space:nowrap">ERD 대역</span>
+        <input type="number" id="erdLo" value="8" style="width:56px"> – <input type="number" id="erdHi" value="13" style="width:56px"> Hz
+        <button id="bErd" style="width:auto;margin-left:8px">분석</button>
+      </div>
+      <div id="erdBox" class="mut">학습 데이터 녹화 후 '분석'을 누르면 채널별로 (왼쪽) 큐 동안의 PSD, (오른쪽) 큐 전 1초 대비 대역 파워 변화(ERD %)를 클래스별로 보여줍니다. 왼팔 → C4 감소, 오른팔 → C3 감소가 기대 패턴입니다.</div>
+    </div>
+
+    <div class="tab" id="tRes">
+      <div class="grid2">
+        <div class="kv" id="res"><span class="mut">아직 학습 전</span></div>
+        <div><canvas id="cvSc" height="260"></canvas><div class="cap" id="scCap"></div></div>
+      </div>
+    </div>
+
+    <div class="tab" id="tCmp">
+      <div class="help" style="margin-bottom:8px">같은 녹화 데이터에 전처리 조합만 바꿔 5-fold 교차검증을 돌립니다 (fold 분할 고정). 단계를 하나씩 추가할 때 정확도가 어떻게 변하는지 보세요.</div>
+      <div id="cmpBox" class="mut">학습 데이터 녹화 후 '전처리 방법 비교'를 누르세요.</div>
+    </div>
+
+    <div class="tab" id="tLog"><div id="log"></div></div>
+  </section>
+</div>
+</main>
+
+<script>
+"use strict";
+// ================================================================ basics
+const CH = ['Fz','C3','Cz','C4','Pz','PO7','Oz','PO8'];
+let FS = 250;
+const $ = id => document.getElementById(id);
+const range = n => Array.from({ length: n }, (_, i) => i);
+const avg = a => { let s = 0; for (const v of a) s += v; return s / a.length; };
+const log = m => { const el = $('log'); el.textContent += `[${new Date().toLocaleTimeString()}] ${m}\n`; el.scrollTop = 1e9; };
+const COLS = ['#9fb4ff', '#ffb59f', '#9fe3c4', '#e6c27a', '#c9a0ff', '#7fd6e6', '#ff9fd0', '#cfcfcf'];
+function rng(seed){ return () => { seed |= 0; seed = seed + 0x6D2B79F5 | 0; let t = Math.imul(seed ^ seed >>> 15, 1 | seed);
+  t = t + Math.imul(t ^ t >>> 7, 61 | t) ^ t; return ((t ^ t >>> 14) >>> 0) / 4294967296; }; }
+function shuffle(a, R = Math.random){ for (let i = a.length - 1; i > 0; i--){ const j = R() * (i + 1) | 0; [a[i], a[j]] = [a[j], a[i]]; } return a; }
+function gauss(){ let u = 0; while (!u) u = Math.random(); return Math.sqrt(-2 * Math.log(u)) * Math.cos(2 * Math.PI * Math.random()); }
+
+const st = {
+  raw: range(8).map(() => []), n: 0,
+  trials: [],            // {onset, label(0=L,1=R), dur}
+  conn: null, simCue: 'rest',
+  mode: 'idle', abort: false,
+  model: null, disp: null, online: null,
+  rateCount: 0, probEMA: 0.5, testTrial: null, testRes: [],
+};
+
+// ================================================================ filters (causal IIR, biquad cascades)
+function bq(type, f0, Q, fs){
+  const w = 2 * Math.PI * f0 / fs, c = Math.cos(w), al = Math.sin(w) / (2 * Q);
+  let b0, b1, b2;
+  if (type === 'lp'){ b0 = (1 - c) / 2; b1 = 1 - c; b2 = (1 - c) / 2; }
+  else if (type === 'hp'){ b0 = (1 + c) / 2; b1 = -(1 + c); b2 = (1 + c) / 2; }
+  else { b0 = 1; b1 = -2 * c; b2 = 1; }                       // notch
+  const a0 = 1 + al;
+  return { b0: b0/a0, b1: b1/a0, b2: b2/a0, a1: -2*c/a0, a2: (1-al)/a0, z1: 0, z2: 0 };
+}
+class Cascade {
+  constructor(s){ this.s = s; }
+  step(x){ for (const f of this.s){ const y = f.b0*x + f.z1; f.z1 = f.b1*x - f.a1*y + f.z2; f.z2 = f.b2*x - f.a2*y; x = y; } return x; }
+}
+const BW4 = [0.5412, 1.3066];   // Q of 4th-order Butterworth sections
+function butterBP(lo, hi, fs){
+  hi = Math.min(hi, fs * 0.45); lo = Math.max(0.1, Math.min(lo, hi - 0.5));
+  return new Cascade([...BW4.map(q => bq('hp', lo, q, fs)), ...BW4.map(q => bq('lp', hi, q, fs))]);
+}
+
+// ================================================================ pipeline config
+function parseBands(s){
+  return s.split(/[,;]/).map(t => t.trim().split(/[-~]/).map(Number)).filter(b => b.length === 2 && b.every(Number.isFinite) && b[1] > b[0]);
+}
+function getP(){
+  return {
+    chans: [...document.querySelectorAll('.chk:checked')].map(e => +e.value),
+    hp: $('pHP').checked, hpF: +$('pHPf').value,
+    notch: $('pNotch').checked, notchF: +$('pNotchF').value,
+    spatial: $('pSpatial').value,
+    bp: $('pBP').checked, bpLo: +$('pBPlo').value, bpHi: +$('pBPhi').value,
+    art: $('pArt').checked, artThr: +$('pArtThr').value,
+    feat: $('pFeat').value, bands: parseBands($('pBands').value),
+    win: +$('pWin').value, lam: +$('pLam').value,
+  };
+}
+function describeP(P){
+  const s = [];
+  s.push(P.chans.map(c => CH[c]).join('/'));
+  if (P.hp) s.push(`HP ${P.hpF}Hz`); if (P.notch) s.push(`노치 ${P.notchF}`);
+  if (P.spatial !== 'none') s.push({ car: 'CAR', lap: 'Laplacian', cz: 'Cz-ref' }[P.spatial]);
+  if (P.bp) s.push(`BP ${P.bpLo}–${P.bpHi}`); if (P.art) s.push(`art>${P.artThr}μV`);
+  s.push(P.feat === 'bp' ? 'band-power ' + P.bands.map(b => b.join('–')).join(',') : P.feat === 'csp' ? 'CSP' : 'log-var');
+  return s.join(' · ');
+}
+
+// one sample in -> {clean, proc, fb}; identical code path offline (training) and online (decoding)
+class Pipeline {
+  constructor(P){
+    this.P = P;
+    this.hp = P.hp ? range(8).map(() => new Cascade([bq('hp', P.hpF, 0.7071, FS)])) : null;
+    this.nt = P.notch ? range(8).map(() => new Cascade([bq('notch', P.notchF, 30, FS)])) : null;
+    this.bp = P.bp ? P.chans.map(() => butterBP(P.bpLo, P.bpHi, FS)) : null;
+    this.fb = P.feat === 'bp' ? P.bands.map(([lo, hi]) => P.chans.map(() => butterBP(lo, hi, FS))) : [];
+    this.x0 = null; this.x = new Float64Array(8);
+  }
+  step(row){
+    const P = this.P, x = this.x;
+    if (!this.x0) this.x0 = Float64Array.from(row);
+    for (let i = 0; i < 8; i++){
+      let v = row[i] - this.x0[i];
+      if (this.hp) v = this.hp[i].step(v);
+      if (this.nt) v = this.nt[i].step(v);
+      x[i] = v;
+    }
+    let ref = 0; if (P.spatial === 'car'){ for (let i = 0; i < 8; i++) ref += x[i]; ref /= 8; }
+    const clean = P.chans.map(c =>
+      P.spatial === 'car' ? x[c] - ref :
+      P.spatial === 'lap' ? x[c] - (x[0] + x[2] + x[4]) / 3 :
+      P.spatial === 'cz'  ? (c === 2 ? x[c] : x[c] - x[2]) : x[c]);
+    const proc = this.bp ? clean.map((v, k) => this.bp[k].step(v)) : clean;
+    const fb = this.fb.map(bank => proc.map((v, k) => bank[k].step(v)));
+    return { clean, proc, fb };
+  }
+}
+
+const cache = { key: null, A: null };
+function runPipeline(P){
+  const key = JSON.stringify(P) + '|' + st.n;
+  if (cache.key === key) return cache.A;
+  const pl = new Pipeline(P), n = st.n, nc = P.chans.length;
+  const A = { clean: range(nc).map(() => new Float32Array(n)), proc: range(nc).map(() => new Float32Array(n)),
+              fb: P.feat === 'bp' ? P.bands.map(() => range(nc).map(() => new Float32Array(n))) : [] };
+  const row = new Array(8);
+  for (let i = 0; i < n; i++){
+    for (let c = 0; c < 8; c++) row[c] = st.raw[c][i];
+    const r = pl.step(row);
+    for (let k = 0; k < nc; k++){ A.clean[k][i] = r.clean[k]; A.proc[k][i] = r.proc[k]; }
+    for (let b = 0; b < A.fb.length; b++) for (let k = 0; k < nc; k++) A.fb[b][k][i] = r.fb[b][k];
+  }
+  cache.key = key; cache.A = A; return A;
+}
+
+// ================================================================ features
+function logvar(a, s, e){
+  const n = e - s; let m = 0; for (let i = s; i < e; i++) m += a[i]; m /= n;
+  let v = 0; for (let i = s; i < e; i++){ const d = a[i] - m; v += d * d; }
+  return Math.log(v / n + 1e-9);
+}
+function covWin(arrs, s, e){
+  const k = arrs.length, n = e - s, m = arrs.map(a => { let t = 0; for (let i = s; i < e; i++) t += a[i]; return t / n; });
+  const C = range(k).map(() => new Array(k).fill(0));
+  for (let a = 0; a < k; a++) for (let b = a; b < k; b++){
+    let t = 0; for (let i = s; i < e; i++) t += (arrs[a][i] - m[a]) * (arrs[b][i] - m[b]);
+    C[a][b] = C[b][a] = t / n;
+  }
+  return C;
+}
+// window [s,e) of arrays A -> {art, v (vector features), cov (for CSP)}
+function featWin(P, A, s, e){
+  let art = false;
+  if (P.art) outer: for (const a of A.clean) for (let i = s; i < e; i++) if (Math.abs(a[i]) > P.artThr){ art = true; break outer; }
+  const w = { art };
+  if (P.feat === 'csp') w.cov = covWin(A.proc, s, e);
+  else if (P.feat === 'logvar') w.v = A.proc.map(a => logvar(a, s, e));
+  else { w.v = []; for (let k = 0; k < A.proc.length; k++) for (let b = 0; b < A.fb.length; b++) w.v.push(logvar(A.fb[b][k], s, e)); }
+  return w;
+}
+function featNames(P){
+  if (P.feat === 'csp'){ const m = cspPairs(P); return [...range(m).map(i => `CSP${i+1} (R↑)`), ...range(m).map(i => `CSP${2*m-i} (L↑)`)]; }
+  if (P.feat === 'logvar') return P.chans.map(c => `${CH[c]} log-var`);
+  const o = []; for (const c of P.chans) for (const b of P.bands) o.push(`${CH[c]} ${b[0]}–${b[1]}`); return o;
+}
+const cspPairs = P => P.chans.length >= 4 ? 2 : 1;
+
+// ================================================================ linear algebra: Jacobi eigen, inverse
+function eigSym(A0){
+  const n = A0.length, a = A0.map(r => r.slice()), V = range(n).map(i => range(n).map(j => +(i === j)));
+  for (let sweep = 0; sweep < 80; sweep++){
+    let off = 0; for (let p = 0; p < n; p++) for (let q = p + 1; q < n; q++) off += a[p][q] ** 2;
+    if (off < 1e-22) break;
+    for (let p = 0; p < n - 1; p++) for (let q = p + 1; q < n; q++){
+      if (Math.abs(a[p][q]) < 1e-300) continue;
+      const th = (a[q][q] - a[p][p]) / (2 * a[p][q]);
+      const t = (th >= 0 ? 1 : -1) / (Math.abs(th) + Math.sqrt(th * th + 1)), c = 1 / Math.sqrt(t * t + 1), s = t * c;
+      for (let k = 0; k < n; k++){ const x = a[k][p], y = a[k][q]; a[k][p] = c*x - s*y; a[k][q] = s*x + c*y; }
+      for (let k = 0; k < n; k++){ const x = a[p][k], y = a[q][k]; a[p][k] = c*x - s*y; a[q][k] = s*x + c*y; }
+      for (let k = 0; k < n; k++){ const x = V[k][p], y = V[k][q]; V[k][p] = c*x - s*y; V[k][q] = s*x + c*y; }
+    }
+  }
+  return { vals: range(n).map(i => a[i][i]), vecs: V };   // eigenvectors are columns of V
+}
+function inv(A){
+  const n = A.length, M = A.map((r, i) => [...r, ...range(n).map(j => +(i === j))]);
+  for (let c = 0; c < n; c++){
+    let p = c; for (let r = c + 1; r < n; r++) if (Math.abs(M[r][c]) > Math.abs(M[p][c])) p = r;
+    [M[c], M[p]] = [M[p], M[c]];
+    const d = M[c][c] || 1e-12; for (let j = 0; j < 2 * n; j++) M[c][j] /= d;
+    for (let r = 0; r < n; r++) if (r !== c){ const f = M[r][c]; for (let j = 0; j < 2 * n; j++) M[r][j] -= f * M[c][j]; }
+  }
+  return M.map(r => r.slice(n));
+}
+const quad = (w, C) => { let s = 0; for (let i = 0; i < w.length; i++) for (let j = 0; j < w.length; j++) s += w[i] * C[i][j] * w[j]; return s; };
+
+// CSP: filters that maximise variance for one class while minimising it for the other
+function trainCSP(covs, y, m){
+  const n = covs[0].length, C = [0, 1].map(() => range(n).map(() => new Array(n).fill(0))), cnt = [0, 0];
+  covs.forEach((S, i) => { let tr = 0; for (let k = 0; k < n; k++) tr += S[k][k];
+    for (let a = 0; a < n; a++) for (let b = 0; b < n; b++) C[y[i]][a][b] += S[a][b] / tr; cnt[y[i]]++; });
+  for (const c of [0, 1]) for (let a = 0; a < n; a++) for (let b = 0; b < n; b++) C[c][a][b] /= cnt[c];
+  const Cs = range(n).map(a => range(n).map(b => C[0][a][b] + C[1][a][b]));
+  const E = eigSym(Cs);
+  const Pw = range(n).map(i => range(n).map(j => E.vecs[j][i] / Math.sqrt(Math.max(E.vals[i], 1e-12))));   // whitening rows
+  const S1 = range(n).map(a => range(n).map(b => { let s = 0; for (let i = 0; i < n; i++) for (let j = 0; j < n; j++) s += Pw[a][i] * C[1][i][j] * Pw[b][j]; return s; }));
+  const F = eigSym(S1), idx = range(n).sort((a, b) => F.vals[b] - F.vals[a]);
+  const filt = i => range(n).map(j => { let s = 0; for (let k = 0; k < n; k++) s += F.vecs[k][i] * Pw[k][j]; return s; });
+  const pick = [...idx.slice(0, m), ...idx.slice(n - m)];
+  return { W: pick.map(filt) };
+}
+function cspFeat(csp, C){ const v = csp.W.map(w => quad(w, C)), s = v.reduce((a, b) => a + b, 0); return v.map(x => Math.log(x / s + 1e-12)); }
+
+// shrinkage LDA on z-scored features
+function trainLDA(X, y, lam){
+  const n = X.length, d = X[0].length;
+  const mu = new Array(d).fill(0), sd = new Array(d).fill(0);
+  for (const x of X) x.forEach((v, j) => mu[j] += v / n);
+  for (const x of X) x.forEach((v, j) => sd[j] += (v - mu[j]) ** 2 / n);
+  for (let j = 0; j < d; j++) sd[j] = Math.sqrt(sd[j]) || 1;
+  const Z = X.map(x => x.map((v, j) => (v - mu[j]) / sd[j]));
+  const m = [new Array(d).fill(0), new Array(d).fill(0)], cnt = [0, 0];
+  Z.forEach((z, i) => { cnt[y[i]]++; z.forEach((v, j) => m[y[i]][j] += v); });
+  m.forEach((mm, c) => mm.forEach((_, j) => mm[j] /= cnt[c]));
+  const S = range(d).map(() => new Array(d).fill(0));
+  Z.forEach((z, i) => { const mm = m[y[i]]; for (let a = 0; a < d; a++) for (let b = 0; b < d; b++) S[a][b] += (z[a] - mm[a]) * (z[b] - mm[b]) / Math.max(1, n - 2); });
+  let tr = 0; for (let a = 0; a < d; a++) tr += S[a][a] / d;
+  for (let a = 0; a < d; a++) for (let b = 0; b < d; b++) S[a][b] = (1 - lam) * S[a][b] + (a === b ? lam * tr : 0);
+  const Si = inv(S), dm = m[1].map((v, j) => v - m[0][j]);
+  const w = Si.map(r => r.reduce((s, v, j) => s + v * dm[j], 0));
+  const b = -w.reduce((s, v, j) => s + v * (m[0][j] + m[1][j]) / 2, 0);
+  return { mu, sd, w, b };
+}
+function ldaDec(M, x){ let s = M.b; for (let j = 0; j < x.length; j++) s += M.w[j] * (x[j] - M.mu[j]) / M.sd[j]; return s; }
+
+// ================================================================ dataset / model / CV
+function buildDataset(P){
+  const A = runPipeline(P), W = Math.round(P.win * FS), step = Math.round(0.25 * FS), s0 = Math.round(0.5 * FS);
+  return st.trials.map(t => {
+    const end = Math.min(t.onset + Math.round(t.dur * FS), st.n), wins = [];
+    for (let e = t.onset + s0 + W; e <= end; e += step) wins.push(featWin(P, A, e - W, e));
+    return { label: t.label, wins };
+  }).filter(t => t.wins.length);
+}
+const featVec = (M, w) => M.P.feat === 'csp' ? cspFeat(M.csp, w.cov) : w.v;
+function fitModel(P, trials){
+  const wins = [], y = [];
+  for (const t of trials) for (const w of t.wins) if (!w.art){ wins.push(w); y.push(t.label); }
+  if (y.filter(v => v === 0).length < 2 || y.filter(v => v === 1).length < 2) throw new Error('아티팩트 제외 후 클래스별 데이터가 부족합니다');
+  const M = { P, csp: null };
+  if (P.feat === 'csp') M.csp = trainCSP(wins.map(w => w.cov), y, cspPairs(P));
+  M.lda = trainLDA(wins.map(w => featVec(M, w)), y, P.lam);
+  return M;
+}
+function crossVal(P, K = 5, seed = 7){
+  const T = buildDataset(P), usable = T.filter(t => t.wins.some(w => !w.art));
+  const nWin = T.reduce((s, t) => s + t.wins.length, 0), nArt = T.reduce((s, t) => s + t.wins.filter(w => w.art).length, 0);
+  const nL = usable.filter(t => !t.label).length, nR = usable.length - nL;
+  if (nL < 3 || nR < 3) throw new Error(`사용 가능한 trial이 부족합니다 (L${nL} / R${nR}, 클래스당 3 이상 필요)`);
+  K = Math.min(K, nL, nR);
+  const R = rng(seed), fold = new Map();
+  for (const lab of [0, 1]) shuffle(usable.filter(t => t.label === lab), R).forEach((t, i) => fold.set(t, i % K));
+  let ok = 0, okW = 0, nW = 0; const cm = [[0, 0], [0, 0]];
+  for (let f = 0; f < K; f++){
+    const M = fitModel(P, usable.filter(t => fold.get(t) !== f));
+    for (const t of usable.filter(t => fold.get(t) === f)){
+      const ds = t.wins.filter(w => !w.art).map(w => ldaDec(M.lda, featVec(M, w)));
+      const pred = avg(ds) > 0 ? 1 : 0; ok += pred === t.label; cm[t.label][pred]++;
+      for (const d of ds){ okW += (d > 0 ? 1 : 0) === t.label; nW++; }
+    }
+  }
+  return { acc: ok / usable.length, winAcc: okW / nW, cm, nUsed: usable.length, nTot: st.trials.length, artFrac: nWin ? nArt / nWin : 0, T: usable, nL, nR };
+}
+function chanceLevel(n, alpha = 0.05){
+  const pmf = [Math.pow(0.5, n)]; for (let k = 1; k <= n; k++) pmf[k] = pmf[k - 1] * (n - k + 1) / k;
+  let tail = 0; for (let k = n; k >= 0; k--){ tail += pmf[k]; if (tail > alpha) return (k + 1) / n; } return 1;
+}
+function checkP(P){
+  if (!P.chans.length) throw new Error('채널을 하나 이상 선택하세요');
+  if (P.feat === 'csp' && P.chans.length < 2) throw new Error('CSP는 채널이 2개 이상 필요합니다');
+  if (P.feat === 'bp' && !P.bands.length) throw new Error('세부 대역 형식: 8-13, 13-30');
+  if (P.spatial === 'car' && P.chans.length === 8 && P.feat === 'csp') log('참고: 8채널 CAR + CSP는 공분산이 특이(rank-deficient)해질 수 있습니다');
+}
+
+// ================================================================ training UI
+function doTrain(){
+  try {
+    const P = getP(); checkP(P);
+    const t0 = performance.now(), cv = crossVal(P), chance = chanceLevel(cv.nUsed);
+    const M = fitModel(P, cv.T); M.cv = cv;
+    st.model = M; startOnline();
+    const names = featNames(P), X = cv.T.map(t => { const ws = t.wins.filter(w => !w.art).map(w => featVec(M, w)); return { label: t.label, x: names.map((_, j) => avg(ws.map(v => v[j]))) }; });
+    const mean = lab => names.map((_, j) => avg(X.filter(t => t.label === lab).map(t => t.x[j])));
+    const mL = mean(0), mR = mean(1);
+    $('res').innerHTML = `
+      <span>파이프라인</span><span class="mut">${describeP(P)}</span>
+      <span>사용 trial</span><span>L ${cv.nL} / R ${cv.nR} <span class="mut">(전체 ${cv.nTot}, 아티팩트 창 ${(cv.artFrac*100).toFixed(0)}% 제외)</span></span>
+      <span>CV 정확도</span><span class="big" style="color:${cv.acc >= chance ? 'var(--ok)' : 'var(--warn)'}">${(cv.acc*100).toFixed(1)}%</span>
+      <span>창 단위 정확도</span><span>${(cv.winAcc*100).toFixed(1)}% <span class="mut">← 실시간 판정에 가까운 값</span></span>
+      <span>우연 수준</span><span>${(chance*100).toFixed(1)}% 이상이어야 유의 (p&lt;.05, n=${cv.nUsed})</span>
+      <span>혼동행렬</span><span>실제 L → L ${cv.cm[0][0]} · R ${cv.cm[0][1]}<br>실제 R → L ${cv.cm[1][0]} · R ${cv.cm[1][1]}</span>
+      <span>특징 평균</span><span>${names.map((f, j) => `${f}: <span class="L">${mL[j].toFixed(2)}</span> / <span class="R">${mR[j].toFixed(2)}</span>`).join('<br>')}</span>
+      <span>LDA 가중치</span><span class="mut">${names.map((f, j) => `${f}: ${M.lda.w[j].toFixed(2)}`).join('<br>')}</span>`;
+    let a = 0, b = names.length - 1;
+    if (P.feat === 'bp' && P.chans.length >= 2){ a = 0; b = P.bands.length; }
+    showTab('tRes');
+    drawScatter(X.map(t => ({ x: t.x[a], y: t.x[b], label: t.label })), names[a], names[b]);
+    $('scCap').textContent = 'trial별 평균 특징 (가로·세로 축 두 개만 표시). 두 색이 갈라질수록 분류가 쉽습니다.';
+    log(`학습: ${describeP(P)} → CV ${(cv.acc*100).toFixed(1)}% (창 ${(cv.winAcc*100).toFixed(1)}%), ${(performance.now()-t0).toFixed(0)} ms`);
+    updateUI();
+  } catch (e){ log('학습 실패: ' + e.message); alert(e.message); }
+}
+
+function doCompare(){
+  const base = getP();
+  try { checkP(base); } catch (e){ alert(e.message); return; }
+  const off = { hp: false, notch: false, spatial: 'none', bp: false, art: false };
+  const presets = [
+    ['① 전처리 없음 · log-var',                     { ...base, ...off, feat: 'logvar' }],
+    ['② + 고역통과 · 노치',                          { ...base, ...off, hp: true, notch: true, feat: 'logvar' }],
+    ['③ + 대역통과 8–30',                            { ...base, ...off, hp: true, notch: true, bp: true, bpLo: 8, bpHi: 30, feat: 'logvar' }],
+    ['④ + μ/β 대역별 파워',                          { ...base, ...off, hp: true, notch: true, bp: true, bpLo: 8, bpHi: 30, feat: 'bp', bands: [[8,13],[13,30]] }],
+    ['⑤ + CAR',                                     { ...base, ...off, hp: true, notch: true, spatial: 'car', bp: true, bpLo: 8, bpHi: 30, feat: 'bp', bands: [[8,13],[13,30]] }],
+    ['⑥ + 아티팩트 제외',                             { ...base, hp: true, notch: true, spatial: 'car', bp: true, bpLo: 8, bpHi: 30, art: true, feat: 'bp', bands: [[8,13],[13,30]] }],
+    ['⑦ CAR + 8–30 + CSP',                          { ...base, hp: true, notch: true, spatial: 'car', bp: true, bpLo: 8, bpHi: 30, feat: 'csp' }],
+    ['★ 현재 설정',                                  base],
+  ];
+  if (base.chans.length < 2) presets.splice(6, 1);
+  const rows = [];
+  for (const [name, P] of presets){
+    try { const cv = crossVal(P); rows.push({ name, P, cv }); }
+    catch (e){ rows.push({ name, P, err: e.message }); }
+  }
+  const n = rows.find(r => r.cv)?.cv.nUsed || 0;
+  $('cmpBox').innerHTML = `<table><tr><th>조합</th><th>CV 정확도</th><th>창 단위</th><th>사용 trial</th><th>설정</th></tr>` +
+    rows.map(r => r.err ? `<tr><td>${r.name}</td><td colspan="4" class="mut">${r.err}</td></tr>` :
+      `<tr><td>${r.name}</td><td><b style="color:${r.cv.acc >= chanceLevel(r.cv.nUsed) ? 'var(--ok)' : 'var(--warn)'}">${(r.cv.acc*100).toFixed(1)}%</b></td>
+       <td>${(r.cv.winAcc*100).toFixed(1)}%</td><td>${r.cv.nUsed}</td><td class="mut">${describeP(r.P)}</td></tr>`).join('') +
+    `</table><div class="help" style="margin-top:8px">초록 = 우연 수준(p&lt;.05) 이상. trial 수가 적으면 차이가 우연일 수 있으니 데이터를 늘려 다시 비교해 보세요.</div>`;
+  showTab('tCmp'); log(`전처리 비교 완료 (${rows.length}개 조합)`);
+}
+
+// ================================================================ ERD / PSD analysis
+function fft(re, im){
+  const n = re.length;
+  for (let i = 1, j = 0; i < n; i++){ let bit = n >> 1; for (; j & bit; bit >>= 1) j ^= bit; j ^= bit;
+    if (i < j){ [re[i], re[j]] = [re[j], re[i]]; [im[i], im[j]] = [im[j], im[i]]; } }
+  for (let len = 2; len <= n; len <<= 1){
+    const ang = -2 * Math.PI / len, wr = Math.cos(ang), wi = Math.sin(ang), h = len >> 1;
+    for (let i = 0; i < n; i += len){ let cr = 1, ci = 0;
+      for (let j = 0; j < h; j++){
+        const a = i + j, b = a + h, vr = re[b]*cr - im[b]*ci, vi = re[b]*ci + im[b]*cr;
+        re[b] = re[a] - vr; im[b] = im[a] - vi; re[a] += vr; im[a] += vi;
+        const t = cr*wr - ci*wi; ci = cr*wi + ci*wr; cr = t; } } }
+}
+const N_FFT = 256, HANN = Float64Array.from(range(N_FFT), i => 0.5 - 0.5 * Math.cos(2 * Math.PI * i / (N_FFT - 1)));
+function welch(x, s, e){
+  const P = new Float64Array(N_FFT / 2 + 1); let cnt = 0;
+  for (let o = s; o + N_FFT <= e; o += N_FFT / 2){
+    const re = new Float64Array(N_FFT), im = new Float64Array(N_FFT); let m = 0;
+    for (let i = 0; i < N_FFT; i++) m += x[o + i]; m /= N_FFT;
+    for (let i = 0; i < N_FFT; i++) re[i] = (x[o + i] - m) * HANN[i];
+    fft(re, im); for (let f = 0; f <= N_FFT / 2; f++) P[f] += re[f] ** 2 + im[f] ** 2; cnt++;
+  }
+  if (!cnt) return null;
+  const U = HANN.reduce((s, v) => s + v * v, 0);
+  for (let f = 0; f < P.length; f++) P[f] = P[f] / cnt / (U * FS) * (f && f < N_FFT / 2 ? 2 : 1);
+  return P;
+}
+const freqs = () => range(N_FFT / 2 + 1).map(f => f * FS / N_FFT);
+
+function doErd(){
+  if (st.trials.length < 4){ alert('먼저 학습 데이터를 녹화하세요'); return; }
+  const P = getP(); try { checkP(P); } catch (e){ alert(e.message); return; }
+  const lo = +$('erdLo').value, hi = +$('erdHi').value;
+  const A = runPipeline({ ...P, feat: 'logvar' }), nc = P.chans.length, n = st.n;
+  const pre = FS, dur = Math.min(...st.trials.map(t => t.dur)), post = FS, L = pre + Math.round(dur * FS) + post;
+  const sm = Math.round(0.25 * FS), fr = freqs();
+  const box = $('erdBox'); box.innerHTML = ''; box.className = '';
+  let excluded = 0;
+  for (let k = 0; k < nc; k++){
+    // band power envelope (squared band-passed, centred moving average)
+    const f = butterBP(lo, hi, FS), sq = new Float64Array(n);
+    for (let i = 0; i < n; i++){ const y = f.step(A.clean[k][i]); sq[i] = y * y; }
+    const cs = new Float64Array(n + 1); for (let i = 0; i < n; i++) cs[i + 1] = cs[i] + sq[i];
+    const pw = i => { const a = Math.max(0, i - sm), b = Math.min(n, i + sm); return (cs[b] - cs[a]) / (b - a); };
+    const erd = [[], []], psd = [[], []];
+    for (const t of st.trials){
+      const s = t.onset - pre; if (s < 0 || s + L > n) continue;
+      if (P.art){ let bad = false; for (const a of A.clean) for (let i = s; i < s + L && !bad; i++) if (Math.abs(a[i]) > P.artThr) bad = true; if (bad){ if (!k) excluded++; continue; } }
+      erd[t.label].push(Float64Array.from(range(L), j => pw(s + j)));   // power; ERD% computed after averaging (Pfurtscheller)
+      const p = welch(A.clean[k], t.onset + Math.round(0.5 * FS), t.onset + Math.round(t.dur * FS)); if (p) psd[t.label].push(p);
+    }
+    const mAvg = arrs => arrs.length ? Float64Array.from(range(arrs[0].length), j => avg(arrs.map(a => a[j]))) : null;
+    const wrap = document.createElement('div'); wrap.className = 'grid2'; wrap.style.marginBottom = '10px';
+    const c1 = document.createElement('canvas'), c2 = document.createElement('canvas');
+    c1.setAttribute('height', 200); c2.setAttribute('height', 200); wrap.append(c1, c2); box.append(wrap);
+    const sel = fr.map((v, i) => [v, i]).filter(([v]) => v >= 2 && v <= 40).map(([, i]) => i);
+    const pL = mAvg(psd[0]), pR = mAvg(psd[1]);
+    drawLines(c1, [pL && { x: sel.map(i => fr[i]), y: sel.map(i => 10 * Math.log10(pL[i] + 1e-12)), color: '#4f8cff', label: `왼팔 (n=${psd[0].length})` },
+                   pR && { x: sel.map(i => fr[i]), y: sel.map(i => 10 * Math.log10(pR[i] + 1e-12)), color: '#ff7a59', label: `오른팔 (n=${psd[1].length})` }].filter(Boolean),
+      { title: `${CH[P.chans[k]]} · 큐 동안 PSD`, xlab: 'Hz', ylab: 'dB (μV²/Hz)', shade: [lo, hi] });
+    const toErd = m => { if (!m) return null; let base = 0; for (let j = 0; j < pre; j++) base += m[j]; base /= pre; return m.map(v => (v / base - 1) * 100); };
+    const eL = toErd(mAvg(erd[0])), eR = toErd(mAvg(erd[1])), tx = range(L).map(j => (j - pre) / FS), step = 5;
+    const ds = a => range(Math.floor(L / step)).map(j => a[j * step]);
+    drawLines(c2, [eL && { x: ds(tx), y: ds(eL), color: '#4f8cff', label: '왼팔' }, eR && { x: ds(tx), y: ds(eR), color: '#ff7a59', label: '오른팔' }].filter(Boolean),
+      { title: `${CH[P.chans[k]]} · ${lo}–${hi} Hz 파워 변화 (ERD %)`, xlab: '큐 기준 시간 (s)', ylab: '%', vlines: [0, dur], hline: 0 });
+  }
+  const cap = document.createElement('div'); cap.className = 'cap';
+  cap.textContent = `현재 전처리(고역통과·노치·공간필터) 적용 후 계산. 음수 = ERD(파워 감소).${excluded ? ` 아티팩트로 ${excluded} trial 제외.` : ''}`;
+  box.append(cap); log(`ERD 분석: ${lo}–${hi} Hz, ${describeP(P)}`);
+}
+
+// ================================================================ plotting
+function fitCanvas(cv){
+  const r = cv.getBoundingClientRect(), d = devicePixelRatio || 1, H = +cv.getAttribute('height');
+  if (cv.width !== Math.round(r.width * d) || cv.height !== Math.round(H * d)){ cv.width = Math.round(r.width * d); cv.height = Math.round(H * d); }
+  const g = cv.getContext('2d'); g.setTransform(d, 0, 0, d, 0, 0); g.clearRect(0, 0, r.width, H); return [g, r.width, H];
+}
+function drawLines(cv, series, o = {}){
+  const [g, W, H] = fitCanvas(cv); if (!series.length || !W) return;
+  const pl = 48, pr = 10, pt = 24, pb = 30;
+  let xs = series.flatMap(s => s.x), ys = series.flatMap(s => s.y).filter(Number.isFinite);
+  if (o.hline !== undefined) ys.push(o.hline);
+  let x0 = Math.min(...xs), x1 = Math.max(...xs), y0 = Math.min(...ys), y1 = Math.max(...ys);
+  const py = (y1 - y0) * 0.08 || 1; y0 -= py; y1 += py;
+  const X = v => pl + (W - pl - pr) * (v - x0) / ((x1 - x0) || 1), Y = v => pt + (H - pt - pb) * (1 - (v - y0) / ((y1 - y0) || 1));
+  g.font = '11px system-ui'; g.fillStyle = '#c9cdd8'; if (o.title) g.fillText(o.title + (o.ylab ? `  [${o.ylab}]` : ''), 8, 14);
+  if (o.shade){ g.fillStyle = 'rgba(79,140,255,.08)'; g.fillRect(X(o.shade[0]), pt, X(o.shade[1]) - X(o.shade[0]), H - pt - pb); }
+  g.strokeStyle = '#2a3040'; g.lineWidth = 1; g.strokeRect(pl, pt, W - pl - pr, H - pt - pb);
+  g.fillStyle = '#8b93a7';
+  for (let i = 0; i <= 4; i++){ const v = y0 + (y1 - y0) * i / 4; g.fillText(v.toFixed(Math.abs(y1 - y0) < 10 ? 1 : 0).replace(/^-0(\.0)?$/, '0'), 4, Y(v) + 4); }
+  for (let i = 0; i <= 5; i++){ const v = x0 + (x1 - x0) * i / 5; g.fillText(v.toFixed(x1 - x0 < 10 ? 1 : 0).replace(/^-0(\.0)?$/, '0'), X(v) - 8, H - 14); }
+  if (o.xlab) g.fillText(o.xlab, W - pr - g.measureText(o.xlab).width, H - 2);
+  g.setLineDash([4, 4]); g.strokeStyle = '#3a4252';
+  for (const v of o.vlines || []){ g.beginPath(); g.moveTo(X(v), pt); g.lineTo(X(v), H - pb); g.stroke(); }
+  if (o.hline !== undefined){ g.beginPath(); g.moveTo(pl, Y(o.hline)); g.lineTo(W - pr, Y(o.hline)); g.stroke(); }
+  g.setLineDash([]);
+  let lx = W - pr - 8;
+  series.slice().reverse().forEach(s => { const w = g.measureText(s.label || '').width; lx -= w + 22; g.fillStyle = s.color; g.fillRect(lx, pt + 7, 10, 3); g.fillText(s.label || '', lx + 14, pt + 13); });
+  for (const s of series){ g.strokeStyle = s.color; g.lineWidth = 1.5; g.beginPath(); s.x.forEach((v, i) => { const px = X(v), py2 = Y(s.y[i]); i ? g.lineTo(px, py2) : g.moveTo(px, py2); }); g.stroke(); }
+}
+function drawScatter(pts, xl, yl){
+  const [g, W, H] = fitCanvas($('cvSc')); if (!pts.length) return;
+  const xs = pts.map(p => p.x), ys = pts.map(p => p.y), pad = 34;
+  const mx = (Math.max(...xs) - Math.min(...xs)) * 0.12 || 0.5, my = (Math.max(...ys) - Math.min(...ys)) * 0.15 || 0.5;
+  const x0 = Math.min(...xs) - mx, x1 = Math.max(...xs) + mx, y0 = Math.min(...ys) - my, y1 = Math.max(...ys) + my * 1.8;
+  const X = v => pad + (W - 2 * pad) * (v - x0) / (x1 - x0), Y = v => H - pad - (H - 2 * pad) * (v - y0) / (y1 - y0);
+  g.strokeStyle = '#2a3040'; g.strokeRect(pad, pad / 2, W - 2 * pad, H - pad * 1.5);
+  g.fillStyle = '#8b93a7'; g.font = '11px system-ui'; g.fillText(xl + ' →', pad, H - 8);
+  g.save(); g.translate(13, H - pad); g.rotate(-Math.PI / 2); g.fillText(yl + ' →', 0, 0); g.restore();
+  for (const p of pts){ g.fillStyle = p.label ? '#ff7a59' : '#4f8cff'; g.beginPath(); g.arc(X(p.x), Y(p.y), 4, 0, 7); g.fill(); }
+  g.fillStyle = '#4f8cff'; g.fillText('● 왼팔', W - pad - 100, pad / 2 + 14); g.fillStyle = '#ff7a59'; g.fillText('● 오른팔', W - pad - 50, pad / 2 + 14);
+}
+
+// ================================================================ live processing
+class Ring {
+  constructor(n){ this.a = new Float32Array(n); this.i = 0; this.len = 0; }
+  push(v){ this.a[this.i] = v; this.i = (this.i + 1) % this.a.length; if (this.len < this.a.length) this.len++; }
+  last(k){ k = Math.min(k, this.len); const o = new Float32Array(k), n = this.a.length; for (let j = 0; j < k; j++) o[j] = this.a[(this.i - k + j + n) % n]; return o; }
+}
+function buildDisp(){
+  const P = getP(); if (!P.chans.length) { st.disp = null; return; }
+  const nc = P.chans.length, R = () => range(nc).map(() => new Ring(5 * FS));
+  st.disp = { P, pl: new Pipeline(P), raw: R(), clean: R(), proc: R() };
+}
+function startOnline(){
+  const M = st.model; if (!M) { st.online = null; return; }
+  const nc = M.P.chans.length, W = Math.round(M.P.win * FS) + 1, R = () => range(nc).map(() => new Ring(W));
+  st.online = { pl: new Pipeline(M.P), W: W - 1, clean: R(), proc: R(), fb: M.P.bands.map(R), since: 0, filled: 0 };
+}
+function onSamples(rows){
+  const D = st.disp, O = st.online;
+  for (const row of rows){
+    for (let c = 0; c < 8; c++) st.raw[c].push(row[c]);
+    st.n++;
+    if (D){ const r = D.pl.step(row); D.P.chans.forEach((c, k) => { D.raw[k].push(row[c]); D.clean[k].push(r.clean[k]); D.proc[k].push(r.proc[k]); }); }
+    if (O){
+      const r = O.pl.step(row); O.filled++;
+      r.clean.forEach((v, k) => { O.clean[k].push(v); O.proc[k].push(r.proc[k]); });
+      r.fb.forEach((b, i) => b.forEach((v, k) => O.fb[i][k].push(v)));
+      if (++O.since >= Math.round(FS / 10)){ O.since = 0; tick(); }
+    }
+  }
+  st.rateCount += rows.length;
+}
+function tick(){
+  const M = st.model, O = st.online;
+  if (!M || !O || (st.mode !== 'online' && st.mode !== 'test') || O.filled < O.W + FS) return;
+  const W = O.W, A = { clean: O.clean.map(r => r.last(W)), proc: O.proc.map(r => r.last(W)), fb: O.fb.map(b => b.map(r => r.last(W))) };
+  const w = featWin(M.P, A, 0, W);
+  if (w.art){ $('pText').textContent = '⚠ 아티팩트 감지 — 판정 보류'; $('pfill').style.opacity = 0.3; return; }
+  $('pfill').style.opacity = 1;
+  const d = ldaDec(M.lda, featVec(M, w)), p = 1 / (1 + Math.exp(-d));
+  st.probEMA = 0.7 * st.probEMA + 0.3 * p; drawProb(st.probEMA);
+  const T = st.testTrial;
+  if (T && st.n - T.onset >= Math.round((0.5 + M.P.win) * FS)) T.dec.push(d);
+}
+function drawProb(p){
+  const el = $('pfill'), x = (p - 0.5) * 100;
+  el.style.left = (x < 0 ? 50 + x : 50) + '%'; el.style.width = Math.abs(x) + '%';
+  el.style.background = p < 0.5 ? 'var(--L)' : 'var(--R)';
+  $('pText').textContent = `P(오른팔) = ${p.toFixed(2)}  →  ${p < 0.5 ? '왼팔' : '오른팔'}`;
+}
+
+function drawSig(){
+  requestAnimationFrame(drawSig);
+  if (!$('tSig').classList.contains('act')) return;
+  const D = st.disp, [g, W, H] = fitCanvas($('cvSig')); if (!D || !W) return;
+  const stage = $('viewStage').value, nc = D.P.chans.length, N = 5 * FS, rowH = H / nc;
+  for (let k = 0; k < nc; k++){
+    let a = D[stage][k].last(N); if (a.length < 2) continue;
+    if (stage === 'raw'){ const m = avg(a); a = a.map(v => v - m); }
+    const cl = D.clean[k].last(N);
+    if (D.P.art){ g.fillStyle = 'rgba(245,185,66,.13)'; for (let i = 0; i < cl.length; i++) if (Math.abs(cl[i]) > D.P.artThr) g.fillRect(W * (i + N - cl.length) / N, k * rowH, Math.max(1, W / N), rowH); }
+    let s = 0; for (const v of a) s += v * v; const rms = Math.sqrt(s / a.length);
+    const sv = $('viewScale').value, lim = sv === 'auto' ? Math.max(4 * rms, 5) : +sv, sc = (rowH / 2 - 6) / lim, y0 = k * rowH + rowH / 2;
+    g.strokeStyle = COLS[k % 8]; g.lineWidth = 1; g.beginPath();
+    for (let i = 0; i < a.length; i++){ const x = W * (i + N - a.length) / N, y = y0 - Math.max(-lim, Math.min(lim, a[i])) * sc; i ? g.lineTo(x, y) : g.moveTo(x, y); }
+    g.stroke();
+    g.fillStyle = '#c9cdd8'; g.font = '12px system-ui';
+    g.fillText(`${CH[D.P.chans[k]]}   rms ${rms.toFixed(1)} μV   (±${lim.toFixed(0)} μV)`, 8, k * rowH + 15);
+    if (k){ g.strokeStyle = '#1e222c'; g.beginPath(); g.moveTo(0, k * rowH); g.lineTo(W, k * rowH); g.stroke(); }
+  }
+}
+function drawPsd(){
+  if (!$('tPsd').classList.contains('act') || !st.disp) return;
+  const D = st.disp, stage = $('viewStage').value, fr = freqs(), sel = fr.map((v, i) => [v, i]).filter(([v]) => v >= 1 && v <= 45).map(([, i]) => i);
+  const series = D.P.chans.map((c, k) => { const a = D[stage][k].last(2 * FS); const p = a.length >= 2 * FS ? welch(a, 0, a.length) : null;
+    return p && { x: sel.map(i => fr[i]), y: sel.map(i => 10 * Math.log10(p[i] + 1e-12)), color: COLS[k % 8], label: CH[c] }; }).filter(Boolean);
+  drawLines($('cvPsd'), series, { title: `PSD · ${$('viewStage').selectedOptions[0].text}`, xlab: 'Hz', ylab: 'dB (μV²/Hz)', shade: [8, 13], vlines: [13, 30] });
+}
+
+// ================================================================ paradigm
+const sleep = ms => new Promise(r => setTimeout(r, ms));
+async function wait(ms){ const t0 = performance.now(); while (performance.now() - t0 < ms){ if (st.abort) return false; await sleep(Math.min(40, ms)); } return !st.abort; }
+let actx = null;
+function beep(){ if ($('beep').value !== '1') return; try { actx = actx || new AudioContext();
+  const o = actx.createOscillator(), g = actx.createGain(); o.frequency.value = 880; g.gain.value = 0.1;
+  o.connect(g).connect(actx.destination); o.start(); o.stop(actx.currentTime + 0.12); } catch (e){} }
+function stim(main, sub, color){ $('stimMain').textContent = main; $('stimMain').style.color = color || 'var(--text)'; $('stimSub').textContent = sub || ''; }
+
+async function runParadigm(kind){
+  const nPer = kind === 'calib' ? +$('nTrial').value : Math.max(5, Math.round(+$('nTrial').value / 2));
+  const seq = shuffle([...Array(nPer).fill(0), ...Array(nPer).fill(1)]);
+  const verb = $('task').value === 'exec' ? '움직이세요 (주먹 쥐었다 펴기 반복)' : '움직임을 상상하세요';
+  const dur = +$('tCue').value;
+  st.mode = kind; st.abort = false; st.testRes = []; updateUI();
+  log(`${kind === 'calib' ? '캘리브레이션' : '온라인 테스트'} 시작: ${seq.length} trials`);
+  for (let i = 0; i < seq.length; i++){
+    $('stimProg').textContent = `${i + 1} / ${seq.length}`;
+    stim('+', '준비 — 화면 중앙을 보고 몸을 이완하세요'); st.simCue = 'rest';
+    if (!await wait(+$('tFix').value * 1000)) break;
+    const lab = seq[i], onset = st.n;
+    stim(lab ? '→' : '←', `${lab ? '오른팔' : '왼팔'}을 ${verb}`, lab ? 'var(--R)' : 'var(--L)');
+    beep(); st.simCue = lab ? 'R' : 'L';
+    if (kind === 'test'){ st.testTrial = { label: lab, onset, dec: [] }; st.probEMA = 0.5; }
+    if (!await wait(dur * 1000)) break;
+    let sub = '휴식';
+    if (kind === 'calib') st.trials.push({ onset, label: lab, dur });
+    else { const T = st.testTrial; st.testTrial = null;
+      if (T && T.dec.length){ const pred = avg(T.dec) > 0 ? 1 : 0, ok = pred === T.label; st.testRes.push(ok);
+        sub = (ok ? '✓ 맞음' : '✗ 틀림') + ' — 휴식';
+        log(`test ${i + 1}: 정답 ${T.label ? 'R' : 'L'} / 예측 ${pred ? 'R' : 'L'} (누적 ${(avg(st.testRes.map(Number)) * 100).toFixed(0)}%)`); }
+      else { sub = '판정 불가 (아티팩트) — 휴식'; } }
+    st.simCue = 'rest'; stim('', sub); updateUI();
+    const r0 = +$('tRest0').value, r1 = Math.max(r0, +$('tRest1').value);
+    if (!await wait((r0 + Math.random() * (r1 - r0)) * 1000)) break;
+  }
+  st.simCue = 'rest'; st.testTrial = null; $('stimProg').textContent = '';
+  if (kind === 'test' && st.testRes.length){
+    const acc = avg(st.testRes.map(Number));
+    stim(`${(acc * 100).toFixed(0)}%`, `온라인 정확도 (${st.testRes.length} trials · 우연 수준 ${(chanceLevel(st.testRes.length) * 100).toFixed(0)}%)`);
+    log(`온라인 테스트 종료: ${(acc * 100).toFixed(1)}%`);
+  } else stim('·', st.abort ? '중지됨' : kind === 'calib' ? '녹화 완료 — ERD 분석 또는 학습을 진행하세요' : '');
+  st.mode = 'idle'; updateUI();
+}
+
+// ================================================================ sources
+const connected = () => !!(st.conn && st.conn.ok);
+async function connect(){
+  try { if ($('srcSel').value === 'serial') await connectSerial(); else connectSim(); }
+  catch (e){ log('연결 실패: ' + e.message); alert('연결 실패: ' + e.message); st.conn = null; }
+  updateUI();
+}
+async function disconnect(){ const c = st.conn; st.conn = null; if (c) try { await c.close(); } catch (e){} log('연결 해제 (녹화 데이터는 유지됩니다)'); updateUI(); }
+
+// Unicorn Hybrid Black over Bluetooth serial — g.tec UnicornBluetoothProtocol
+// start 61 7C 87 (ack 00 00 00), stop 63 5C C5; 45-byte frame:
+// C0 00 | battery | 8× EEG int24 big-endian | acc 3× int16 LE | gyro 3× int16 LE | counter uint32 LE | 0D 0A
+const SPP_UUID = '00001101-0000-1000-8000-00805f9b34fb', EEG_SCALE = 4500000 / 50331642;
+async function connectSerial(){
+  if (!('serial' in navigator)) throw new Error('Web Serial 미지원 브라우저입니다. Chrome 또는 Edge(데스크톱)로 열어주세요.');
+  let port;
+  try { port = await navigator.serial.requestPort({ allowedBluetoothServiceClassIds: [SPP_UUID] }); }
+  catch (e){ if (e.name === 'NotFoundError'){ log('포트 선택 취소'); return; } port = await navigator.serial.requestPort(); }
+  await port.open({ baudRate: 115200, bufferSize: 16384 });
+  const w = port.writable.getWriter(); await w.write(new Uint8Array([0x61, 0x7C, 0x87])); w.releaseLock();
+  const reader = port.readable.getReader();
+  const conn = { type: 'serial', ok: true, reader, gotFrame: false, battery: null, lastCnt: null, lost: 0 };
+  conn.close = async () => { conn.ok = false;
+    try { const w2 = port.writable.getWriter(); await w2.write(new Uint8Array([0x63, 0x5C, 0xC5])); w2.releaseLock(); } catch (e){}
+    try { await reader.cancel(); } catch (e){} try { reader.releaseLock(); } catch (e){} try { await port.close(); } catch (e){} };
+  FS = 250; st.conn = conn; buildDisp(); startOnline();
+  log('포트 열림 · 수집 시작 명령 전송 · 데이터 대기 중');
+  setTimeout(() => { if (st.conn === conn && !conn.gotFrame){
+    log('3초간 Unicorn 데이터가 없습니다. 다른 COM 포트(Windows는 "보내는" 포트)를 고르거나, 전원·Unicorn Suite 점유 여부를 확인하세요.'); disconnect(); } }, 3000);
+  (async () => {
+    let buf = new Uint8Array(0);
+    try {
+      while (conn.ok){
+        const { value, done } = await reader.read(); if (done) break; if (!value || !value.length) continue;
+        const nb = new Uint8Array(buf.length + value.length); nb.set(buf); nb.set(value, buf.length); buf = nb;
+        const rows = []; let i = 0;
+        while (i + 45 <= buf.length){
+          if (buf[i] === 0xC0 && buf[i + 1] === 0x00 && buf[i + 43] === 0x0D && buf[i + 44] === 0x0A){
+            const row = new Array(8);
+            for (let c = 0; c < 8; c++){ const o = i + 3 + c * 3; let v = (buf[o] << 16) | (buf[o + 1] << 8) | buf[o + 2]; if (v & 0x800000) v -= 0x1000000; row[c] = v * EEG_SCALE; }
+            conn.battery = Math.round(100 * (buf[i + 2] & 15) / 15);
+            const cnt = (buf[i + 39] | (buf[i + 40] << 8) | (buf[i + 41] << 16) | (buf[i + 42] << 24)) >>> 0;
+            if (conn.lastCnt !== null && cnt !== conn.lastCnt + 1) conn.lost += Math.max(0, cnt - conn.lastCnt - 1);
+            conn.lastCnt = cnt; rows.push(row); i += 45;
+          } else i++;
+        }
+        buf = buf.slice(i);
+        if (rows.length){ if (!conn.gotFrame){ conn.gotFrame = true; log('Unicorn 데이터 수신 시작 (250 Hz)'); updateUI(); } onSamples(rows); }
+      }
+    } catch (e){ if (conn.ok) log('시리얼 읽기 오류: ' + e.message); }
+    if (st.conn === conn){ st.conn = null; log('Unicorn 연결 종료'); updateUI(); }
+  })();
+}
+
+// Simulator with realistic nuisances: DC offset + drift, 1/f noise, common-mode noise, 60 Hz,
+// posterior alpha leaking to all channels, eye blinks (frontal), motion spikes, and variable-depth mu/beta ERD.
+function connectSim(){
+  FS = 250; buildDisp(); startOnline();
+  const R = Math.random, dc = range(8).map(() => (R() - 0.5) * 4000), drift = range(8).map(() => 0), ar = range(8).map(() => 0);
+  const ph = range(8).map(() => [R() * 6.28, R() * 6.28]), amp = range(8).map(() => 1), env = range(8).map(() => 0);
+  let aEnv = 0;
+  const muAmp = [2, 7, 4, 7, 2, 1.5, 1, 1.5], alphaW = [0.3, 0.35, 0.35, 0.35, 0.6, 1, 1, 1];
+  let k = 0, common = 0, lastCue = 'rest', depth = 0.5, blinkT = -9, spikeT = -9, spikeCh = 0, alphaPh = R() * 6.28;
+  const t0 = performance.now();
+  const timer = setInterval(() => {
+    const due = Math.floor((performance.now() - t0) / 1000 * FS), rows = [];
+    while (k < due){
+      const t = k / FS, cue = st.simCue;
+      if (cue !== lastCue){ lastCue = cue; depth = 0.35 + 0.6 * R(); }   // ERD depth varies by trial (1 = no ERD)
+      if (R() < 0.25 / FS) blinkT = t; if (R() < 0.03 / FS){ spikeT = t; spikeCh = R() * 8 | 0; }
+      common = 0.995 * common + gauss() * 1.5;
+      aEnv = 0.998 * aEnv + gauss() * 0.02; alphaPh += 2 * Math.PI * 10 / FS + gauss() * 0.2;
+      const alpha = 14 * Math.max(0.2, 1 + aEnv) * Math.sin(alphaPh);
+      const blink = 160 * Math.exp(-(((t - blinkT) / 0.08) ** 2)), line = 12 * Math.sin(2 * Math.PI * 60 * t);
+      const row = [];
+      for (let c = 0; c < 8; c++){
+        let target = 1;
+        if ((c === 1 && cue === 'R') || (c === 3 && cue === 'L')) target = depth;
+        else if ((c === 1 && cue === 'L') || (c === 3 && cue === 'R') || (c === 2 && cue !== 'rest')) target = 0.92;
+        amp[c] += (target - amp[c]) * 0.008;
+        ar[c] = 0.98 * ar[c] + gauss() * 1.2; drift[c] += gauss() * 0.4;
+        env[c] = 0.997 * env[c] + gauss() * 0.02;   // slow random waxing/waning of the rhythm
+        ph[c][0] += 2 * Math.PI * 11 / FS + gauss() * 0.22; ph[c][1] += 2 * Math.PI * 22 / FS + gauss() * 0.3;
+        const mu = muAmp[c] * amp[c] * Math.max(0.2, 1 + env[c]) * Math.sin(ph[c][0]);
+        const beta = (c === 1 || c === 3 ? 2.5 : 0.8) * amp[c] * Math.sin(ph[c][1]);
+        const bl = blink * (c === 0 ? 1 : c <= 3 ? 0.3 : 0.08);
+        const sp = (c === spikeCh || R() < 0.3) && t - spikeT < 0.06 && t >= spikeT ? 250 : 0;
+        row.push(dc[c] + drift[c] + mu + beta + alphaW[c] * alpha + common + line + ar[c] + 2 * gauss() + bl + sp);
+      }
+      rows.push(row); k++;
+    }
+    if (rows.length) onSamples(rows);
+  }, 40);
+  st.conn = { type: 'sim', ok: true, close: () => clearInterval(timer) };
+  log('시뮬레이터 시작: DC·드리프트, 60 Hz, 공통잡음, 후두엽 α, 눈 깜빡임, 움직임 스파이크 포함 · 왼팔 → C4 ERD, 오른팔 → C3 ERD');
+}
+
+// ================================================================ save / load
+function download(name, blob){ const u = URL.createObjectURL(blob), a = document.createElement('a'); a.href = u; a.download = name; a.click(); setTimeout(() => URL.revokeObjectURL(u), 1000); }
+const stamp = () => new Date().toISOString().slice(0, 19).replace(/[:T]/g, '-');
+function saveJSON(){
+  const d = { format: 'unicorn-mi-v2', fs: FS, channels: CH, unit: 'uV', trials: st.trials, task: $('task').value, raw: st.raw.map(a => a.map(v => Math.round(v * 100) / 100)) };
+  download(`eeg_mi_${stamp()}.json`, new Blob([JSON.stringify(d)], { type: 'application/json' })); log(`저장: ${st.n} samples, ${st.trials.length} trials`);
+}
+function saveCSV(){
+  const mk = new Map(st.trials.map(t => [t.onset, t.label + 1]));
+  const lines = ['sample,time_s,' + CH.join(',') + ',marker'];
+  for (let i = 0; i < st.n; i++) lines.push(`${i},${(i / FS).toFixed(3)},${st.raw.map(a => a[i].toFixed(2)).join(',')},${mk.get(i) || 0}`);
+  download(`eeg_mi_${stamp()}.csv`, new Blob([lines.join('\n')], { type: 'text/csv' })); log('CSV 저장 (marker: 1=왼팔 큐 시작, 2=오른팔 큐 시작)');
+}
+async function load(file){
+  const d = JSON.parse(await file.text());
+  if (connected()) await disconnect();
+  FS = d.fs || 250; st.raw = d.raw.map(a => Array.from(a)); st.n = st.raw[0].length;
+  st.trials = (d.trials || []).map(t => ({ dur: +$('tCue').value, ...t }));
+  st.model = null; st.online = null; cache.key = null; buildDisp(); updateUI();
+  log(`불러옴: ${(st.n / FS).toFixed(0)} s, ${st.trials.length} trials → ERD 분석·학습·비교 가능`);
+}
+
+// ================================================================ UI
+function showTab(id){ document.querySelectorAll('#tabs button').forEach(b => b.classList.toggle('act', b.dataset.t === id));
+  document.querySelectorAll('.tab').forEach(t => t.classList.toggle('act', t.id === id)); }
+function updateUI(){
+  const conn = connected(), busy = st.mode !== 'idle', nL = st.trials.filter(t => !t.label).length;
+  $('pConn').textContent = conn ? (st.conn.type === 'sim' ? '시뮬레이터' : 'Unicorn 연결됨') : '연결 안 됨'; $('pConn').className = 'pill ' + (conn ? 'on' : 'bad');
+  $('bConn').textContent = conn ? '연결 해제' : '연결 · 녹화 시작'; $('bConn').className = conn ? '' : 'primary';
+  $('bConn').disabled = busy; $('srcSel').disabled = conn;
+  $('pTrials').textContent = `trials L${nL} / R${st.trials.length - nL}`;
+  $('pModel').textContent = st.model ? `모델 ✓ CV ${(st.model.cv.acc * 100).toFixed(0)}%` : '모델 없음'; $('pModel').className = 'pill ' + (st.model ? 'on' : '');
+  $('bCalib').disabled = !conn || busy;
+  $('bTrain').disabled = $('bCmp').disabled = busy || st.trials.length < 6;
+  $('bOnline').disabled = !conn || !st.model || (busy && st.mode !== 'online');
+  $('bOnline').textContent = st.mode === 'online' ? '실시간 디코딩 끄기' : '실시간 디코딩 (자유)';
+  $('bTest').disabled = !conn || !st.model || busy;
+  $('bStop').disabled = !(st.mode === 'calib' || st.mode === 'test');
+  $('bLoad').disabled = $('bClear').disabled = busy;
+  const live = st.mode === 'online' || st.mode === 'test';
+  $('pbar').style.visibility = live ? 'visible' : 'hidden'; if (!live) $('pText').innerHTML = '&nbsp;';
+  $('connHelp').textContent = $('srcSel').value === 'serial'
+    ? 'Bluetooth로 페어링된 Unicorn을 연결합니다. 목록에서 UN-xxxx 또는 해당 COM 포트를 고르세요. Unicorn Suite/Recorder는 꺼두세요. (Chrome·Edge 데스크톱)'
+    : '헤드셋 없이 전체 흐름을 연습합니다. 실제 EEG의 대표적인 잡음이 섞여 있어 전처리 효과를 비교할 수 있어요.';
+  for (const [id, on] of [['sHP', $('pHP').checked], ['sNotch', $('pNotch').checked], ['sSp', $('pSpatial').value !== 'none'], ['sBP', $('pBP').checked], ['sArt', $('pArt').checked]]) $(id).classList.toggle('on', on);
+  const f = $('pFeat').value; $('bandsRow').style.display = f === 'bp' ? 'flex' : 'none';
+  $('featHelp').textContent = { bp: '전처리된 신호를 세부 대역으로 다시 나눠 채널×대역별 log 파워를 씁니다. 해석이 쉬워 입문용으로 좋습니다.',
+    logvar: '전처리 후 신호(대역통과 결과)의 채널별 log 분산 = 해당 대역 전체 파워.',
+    csp: 'Common Spatial Pattern: 두 클래스 간 분산 차이가 최대가 되도록 채널을 선형 결합한 뒤 log 분산을 씁니다. 대역통과(8–30 Hz)와 함께 쓰세요.' }[f];
+  $('pDur').textContent = `녹화 ${(st.n / FS).toFixed(0)} s`;
+}
+function onSettingChange(){
+  buildDisp();
+  if (st.model) log('참고: 설정이 바뀌었습니다. 실시간 디코딩은 학습 당시 설정으로 계속 동작하며, 바뀐 설정을 쓰려면 다시 학습하세요.');
+  updateUI();
+}
+
+function init(){
+  $('chGrid').innerHTML = CH.map((n, i) => `<label><input type="checkbox" class="chk" value="${i}" ${i === 1 || i === 3 ? 'checked' : ''}> ${n}</label>`).join('');
+  document.querySelectorAll('.side input, .side select').forEach(el => { if (!['srcSel', 'fileIn', 'task', 'nTrial', 'tFix', 'tCue', 'tRest0', 'tRest1', 'beep'].includes(el.id)) el.addEventListener('change', onSettingChange); });
+  $('srcSel').onchange = updateUI;
+  $('bConn').onclick = () => connected() ? disconnect() : connect();
+  $('bCalib').onclick = () => runParadigm('calib');
+  $('bTest').onclick = () => runParadigm('test');
+  $('bStop').onclick = () => { st.abort = true; };
+  $('bTrain').onclick = doTrain;
+  $('bCmp').onclick = doCompare;
+  $('bErd').onclick = doErd;
+  $('bOnline').onclick = () => { st.mode = st.mode === 'online' ? 'idle' : 'online'; st.probEMA = 0.5;
+    stim(st.mode === 'online' ? '◎' : '·', st.mode === 'online' ? `왼팔/오른팔을 자유롭게 ${$('task').value === 'exec' ? '움직여' : '상상해'} 보세요` : ''); updateUI(); };
+  $('bSave').onclick = saveJSON; $('bCSV').onclick = saveCSV;
+  $('bLoad').onclick = () => $('fileIn').click();
+  $('fileIn').onchange = e => { if (e.target.files[0]) load(e.target.files[0]); e.target.value = ''; };
+  $('bClear').onclick = () => { if (confirm('녹화된 신호·trial·모델을 모두 지웁니다.')){ st.raw = range(8).map(() => []); st.n = 0; st.trials = []; st.model = null; cache.key = null; buildDisp(); startOnline(); updateUI(); log('녹화 초기화'); } };
+  document.querySelectorAll('#tabs button').forEach(b => b.onclick = () => showTab(b.dataset.t));
+  setInterval(() => {
+    const c = st.conn;
+    $('pRate').textContent = `${st.rateCount} Hz` + (c && c.battery != null ? ` · 배터리 ${c.battery}%` : '') + (c && c.lost ? ` · 손실 ${c.lost}` : '');
+    $('pRate').className = 'pill ' + (st.rateCount > FS * 0.8 ? 'on' : connected() ? 'bad' : '');
+    st.rateCount = 0; $('pDur').textContent = `녹화 ${(st.n / FS).toFixed(0)} s`;
+  }, 1000);
+  setInterval(drawPsd, 500);
+  buildDisp(); drawSig(); updateUI();
+  if (!('serial' in navigator)) log('⚠ 이 브라우저는 Web Serial을 지원하지 않습니다. Unicorn 직접 연결은 Chrome/Edge 데스크톱에서 가능합니다 (시뮬레이터는 사용 가능).');
+}
+init();
+</script>
+</body>
+</html>
