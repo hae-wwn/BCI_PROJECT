@@ -6,6 +6,7 @@ hidden = collect_submodules("sklearn.utils") + [
     "sklearn.discriminant_analysis", "sklearn.preprocessing", "sklearn.pipeline",
     "scipy.signal", "scipy.linalg", "scipy.stats", "scipy.ndimage",
     "serial.tools.list_ports",
+    "ctypes", "winsound", "wave",
 ]
 
 a = Analysis(
