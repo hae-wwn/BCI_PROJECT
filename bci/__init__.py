@@ -8,4 +8,4 @@ from .config import PipelineConfig
 from .recording import Recording, Trial
 
 __all__ = ["CH_NAMES", "FS", "PipelineConfig", "Recording", "Trial"]
-__version__ = "0.2.1"
+__version__ = "0.3.0"
