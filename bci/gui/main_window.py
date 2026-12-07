@@ -394,6 +394,13 @@ class MainWindow(QMainWindow):
         self.ck_beep.setChecked(True)
         self.ck_beep.setToolTip("눈을 감고도 진행할 수 있도록 왼손/오른손 큐 소리를 다르게 냅니다")
         f.addRow(self.ck_beep)
+        hs = QHBoxLayout()
+        for txt, kind in (("◀ 왼손", "left"), ("오른손 ▶", "right"), ("끝", "stop")):
+            b = QPushButton(txt)
+            b.setToolTip("소리 미리듣기")
+            b.clicked.connect(lambda _=False, k=kind: sound.play(k))
+            hs.addWidget(b)
+        f.addRow("미리듣기", hs)
         sv.addWidget(g)
 
         # 6. run
