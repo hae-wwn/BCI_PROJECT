@@ -58,7 +58,7 @@ class Pipeline:
         self.hp = SosFilter(butter(2, cfg.hp_freq, btype="highpass", fs=fs, output="sos"), N_EEG) if cfg.hp else None
         self.notch = SosFilter(tf2sos(*iirnotch(cfg.notch_freq, 30.0, fs)), N_EEG) if cfg.notch else None
         self.bp = SosFilter(bandpass_sos(cfg.bp_lo, cfg.bp_hi, fs), nc) if cfg.bandpass else None
-        self.fb = [SosFilter(bandpass_sos(lo, hi, fs), nc) for lo, hi in cfg.bands] if cfg.feature == "bandpower" else []
+        self.fb = [SosFilter(bandpass_sos(lo, hi, fs), nc) for lo, hi in cfg.bands] if cfg.feature in ("bandpower", "relpower") else []
         self.art_lp = SosFilter(bandpass_sos(*ART_BAND, fs), nc)
 
     def process(self, x: np.ndarray) -> Processed:

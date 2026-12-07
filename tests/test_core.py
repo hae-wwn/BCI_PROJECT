@@ -147,3 +147,11 @@ def test_label_scheme_with_baseline(tmp_path):
     rec.save_csv(tmp_path / "r.csv")
     m = np.loadtxt(tmp_path / "r.csv", delimiter=",", skiprows=1)[:, -1]
     assert set(np.unique(m)) == {-1, 0, 1, 2}
+
+
+def test_relpower_and_presets(rec):
+    from bci.model import compare_pipelines
+    cv = cross_validate(rec, PipelineConfig(feature="relpower", win=2.0))
+    assert cv.n_used > 40 and cv.acc >= cv.chance
+    rows = compare_pipelines(rec, PipelineConfig())
+    assert len(rows) >= 12 and all(not isinstance(r, str) for _, _, r in rows)

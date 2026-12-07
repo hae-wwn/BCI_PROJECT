@@ -20,6 +20,7 @@ from PySide6.QtWidgets import (QApplication, QCheckBox, QComboBox, QDoubleSpinBo
                                QTableWidgetItem, QTabWidget, QTextBrowser, QVBoxLayout, QWidget)
 
 from .. import __version__, updater
+from . import sound
 from ..acquisition import Simulator, UnicornSerial, list_serial_ports
 from ..analysis import erd_analysis, psd
 from ..config import FEATURES, SPATIAL_FILTERS, PipelineConfig, parse_bands
@@ -373,24 +374,25 @@ class MainWindow(QMainWindow):
         self.cb_task = QComboBox()
         self.cb_task.addItems(["실제 움직임", "움직임 상상 (MI)"])
         f.addRow("과제", self.cb_task)
-        self.sp_base = _ispin(60, 0, 300)
+        self.sp_base = _ispin(30, 0, 300)
         self.sp_base.setSuffix(" s")
         self.sp_base.setToolTip("캘리브레이션 시작 전 가만히 있는 기준선 녹화 (label 0). 0이면 생략")
         f.addRow("기준선", self.sp_base)
-        self.sp_ntrial = _ispin(20, 4, 100)
+        self.sp_ntrial = _ispin(10, 4, 100)
         f.addRow("클래스당 trial", self.sp_ntrial)
-        self.sp_fix = _dspin(2.0, 1.0, 10, 0.5)
+        self.sp_fix = _dspin(3.0, 1.0, 10, 0.5)
         f.addRow("준비 + (s)", self.sp_fix)
-        self.sp_cue = _dspin(4.0, 2.0, 10, 0.5)
+        self.sp_cue = _dspin(6.0, 2.0, 10, 0.5)
         f.addRow("큐 (s)", self.sp_cue)
         hr = QHBoxLayout()
-        self.sp_r0, self.sp_r1 = _dspin(2.0, 0.0, 10, 0.5), _dspin(3.0, 0.0, 10, 0.5)
+        self.sp_r0, self.sp_r1 = _dspin(3.0, 0.0, 10, 0.5), _dspin(4.0, 0.0, 10, 0.5)
         hr.addWidget(self.sp_r0)
         hr.addWidget(QLabel("–"))
         hr.addWidget(self.sp_r1)
         f.addRow("휴식 (s)", hr)
-        self.ck_beep = QCheckBox("큐 소리")
+        self.ck_beep = QCheckBox("큐 소리 (왼손 낮은 음 1번 · 오른손 높은 음 2번 · 끝 짧은 음)")
         self.ck_beep.setChecked(True)
+        self.ck_beep.setToolTip("눈을 감고도 진행할 수 있도록 왼손/오른손 큐 소리를 다르게 냅니다")
         f.addRow(self.ck_beep)
         sv.addWidget(g)
 
@@ -535,11 +537,21 @@ class MainWindow(QMainWindow):
 
         w = QWidget()
         wl = QVBoxLayout(w)
-        wl.addWidget(_help("같은 녹화 데이터에 전처리 조합만 바꿔 5-fold 교차검증 (fold 분할 고정)."))
+        hh = QHBoxLayout()
+        hh.addWidget(_help("미리 설정한 전처리 조합별 왼손/오른손 5-fold 교차검증. 녹화가 끝나거나 파일을 불러오면 자동 계산. "
+                           "행을 더블클릭하면 그 설정이 왼쪽 패널에 적용됩니다."))
+        self.btn_cmp2 = QPushButton("다시 계산")
+        self.btn_cmp2.setFixedWidth(90)
+        hh.addWidget(self.btn_cmp2)
+        wl.addLayout(hh)
         self.cmp_table = QTableWidget(0, 5)
-        self.cmp_table.setHorizontalHeaderLabels(["조합", "CV 정확도", "창 단위", "사용 trial", "설정"])
+        self.cmp_rows = []
+        self.cmp_table.setHorizontalHeaderLabels(["조합", "왼/오 정확도", "창 단위", "사용 trial", "설정"])
         self.cmp_table.horizontalHeader().setStretchLastSection(True)
         self.cmp_table.verticalHeader().setVisible(False)
+        self.cmp_table.setEditTriggers(QTableWidget.NoEditTriggers)
+        self.cmp_table.setSelectionBehavior(QTableWidget.SelectRows)
+        self.cmp_table.cellDoubleClicked.connect(self._apply_cmp_row)
         wl.addWidget(self.cmp_table)
         self.tabs.addTab(w, "전처리 비교")
 
@@ -564,6 +576,7 @@ class MainWindow(QMainWindow):
         self.btn_stop.clicked.connect(self._abort)
         self.btn_train.clicked.connect(self._train)
         self.btn_cmp.clicked.connect(self._compare)
+        self.btn_cmp2.clicked.connect(self._compare)
         self.btn_online.clicked.connect(self._toggle_online)
         self.btn_erd.clicked.connect(self._erd)
         for wdg in (*self.ch_boxes, self.ck_hp, self.ck_notch, self.ck_bp, self.ck_art):
@@ -720,7 +733,7 @@ class MainWindow(QMainWindow):
             return
         W, nc = round(m.cfg.win * FS), len(m.cfg.chans)
         self.online = {"pl": Pipeline(m.cfg), "W": W, "clean": Ring(W, nc), "proc": Ring(W, nc), "art": Ring(W, nc),
-                       "fb": [Ring(W, nc) for _ in m.cfg.bands] if m.cfg.feature == "bandpower" else [], "filled": 0}
+                       "fb": [Ring(W, nc) for _ in m.cfg.bands] if m.cfg.feature in ("bandpower", "relpower") else [], "filled": 0}
 
     def _settings_changed(self, *_):
         self._rebuild_disp()
@@ -829,6 +842,15 @@ class MainWindow(QMainWindow):
         W = o["W"]
         P = Processed(o["clean"].last(W), o["proc"].last(W), [r.last(W) for r in o["fb"]], o["art"].last(W))
         w = window_features(m.cfg, P, 0, W)
+        if m.cfg.feature == "relpower":
+            in_cue = self.test_trial is not None
+            base = o.get("base")
+            if base is None:
+                base = o["base"] = w.v.copy()
+            elif not in_cue and not w.art:      # baseline follows rest periods (free mode: slow running average)
+                a = 0.05 if self.mode == "test" else 0.01
+                o["base"] = base = (1 - a) * base + a * w.v
+            w.v = w.v - base
         if w.art:
             self.lb_prob.setText("⚠ 아티팩트 감지 — 판정 보류")
             self.prob.set(self.prob_ema, dim=True)
@@ -898,6 +920,8 @@ class MainWindow(QMainWindow):
                 self._stim("+", "기준선 — 화면 중앙 + 를 보며 편하게 가만히 있으세요")
                 yield 1000
             self.rec.add_trial(onset, REST, float(steps))
+            if self.ck_beep.isChecked():
+                sound.play("stop")
             self.log(f"기준선 {steps}s 녹화 (label 0)")
         for i, lab in enumerate(seq):
             self.lb_prog.setText(f"{i + 1} / {len(seq)}")
@@ -907,12 +931,14 @@ class MainWindow(QMainWindow):
             onset = self.rec.n
             self._stim("→" if lab else "←", f"{'오른팔' if lab else '왼팔'}을 {verb}", C_RIGHT if lab else C_LEFT)
             if self.ck_beep.isChecked():
-                QApplication.beep()
+                sound.play("right" if lab else "left")
             self._set_cue("R" if lab else "L")
             if kind == "test":
                 self.test_trial = {"label": lab, "onset": onset, "dec": []}
                 self.prob_ema = 0.5
             yield dur * 1000
+            if self.ck_beep.isChecked():
+                sound.play("stop")
             sub = "휴식"
             if kind == "calib":
                 self.rec.add_trial(onset, RIGHT if lab else LEFT, dur)
@@ -943,6 +969,7 @@ class MainWindow(QMainWindow):
         self.mode = "idle"
         if kind == "calib":
             self._export(auto=True)
+            QTimer.singleShot(200, lambda: self._compare(auto=True))
         self._update_ui()
 
     # ================================================================= training / analysis
@@ -974,7 +1001,7 @@ class MainWindow(QMainWindow):
           <p>우연 수준: {cv.chance * 100:.1f}% 이상이어야 유의 (p&lt;.05, n={cv.n_used})</p>
           <p>혼동행렬: 실제 L → L {cv.cm[0, 0]} · R {cv.cm[0, 1]} &nbsp;|&nbsp; 실제 R → L {cv.cm[1, 0]} · R {cv.cm[1, 1]}</p>
           <table cellpadding='4'><tr style='color:#8b93a7'><td>특징</td><td>왼팔 평균</td><td>오른팔 평균</td><td>LDA 가중치(z)</td></tr>{rows}</table>""")
-        a, b = (0, len(cfg.bands)) if cfg.feature == "bandpower" and len(cfg.chans) >= 2 else (0, len(names) - 1)
+        a, b = (0, len(cfg.bands)) if cfg.feature in ("bandpower", "relpower") and len(cfg.chans) >= 2 else (0, len(names) - 1)
         self.sc_plot.clear()
         self.sc_plot.addLegend()
         for lab, color, nm in ((0, C_LEFT, "왼팔"), (1, C_RIGHT, "오른팔")):
@@ -986,11 +1013,16 @@ class MainWindow(QMainWindow):
         self.log(f"학습: {cfg.describe()} → CV {cv.acc * 100:.1f}% (창 {cv.win_acc * 100:.1f}%), {time.time() - t0:.1f}s")
         self._update_ui()
 
-    def _compare(self):
+    def _compare(self, auto: bool = False):
+        if len(self.rec.task_trials) < 6:
+            if not auto:
+                self._err("왼손/오른손 trial이 6개 이상 필요합니다")
+            return
         try:
             self.cfg().validate()
         except ValueError as e:
-            self._err(str(e))
+            if not auto:
+                self._err(str(e))
             return
         QApplication.setOverrideCursor(Qt.WaitCursor)
         try:
@@ -998,7 +1030,10 @@ class MainWindow(QMainWindow):
         finally:
             QApplication.restoreOverrideCursor()
         t = self.cmp_table
+        self.cmp_rows = rows
         t.setRowCount(len(rows))
+        ok_rows = [r for _, _, r in rows if not isinstance(r, str)]
+        best = max((r.acc for r in ok_rows), default=None)
         for i, (name, cfg, r) in enumerate(rows):
             t.setItem(i, 0, QTableWidgetItem(name))
             if isinstance(r, str):
@@ -1006,8 +1041,9 @@ class MainWindow(QMainWindow):
                 for j in (2, 3, 4):
                     t.setItem(i, j, QTableWidgetItem(""))
                 continue
-            it = QTableWidgetItem(f"{r.acc * 100:.1f}%")
+            it = QTableWidgetItem(f"{r.acc * 100:.1f}%" + ("  ★" if r.acc == best else ""))
             it.setForeground(QColor("#3ecf8e" if r.significant else "#f5b942"))
+            it.setToolTip(f"우연 수준 {r.chance * 100:.0f}% 이상이면 초록 (p<.05)")
             t.setItem(i, 1, it)
             t.setItem(i, 2, QTableWidgetItem(f"{r.win_acc * 100:.1f}%"))
             t.setItem(i, 3, QTableWidgetItem(str(r.n_used)))
@@ -1018,7 +1054,35 @@ class MainWindow(QMainWindow):
         t.resizeColumnsToContents()
         t.resizeRowsToContents()
         self.tabs.setCurrentIndex(4)
-        self.log(f"전처리 비교 완료 ({len(rows)}개 조합)")
+        if best is not None:
+            bn = next(n for n, _, r in rows if not isinstance(r, str) and r.acc == best)
+            self.log(f"전처리 비교 완료 ({len(rows)}개) — 최고 {best * 100:.1f}%: {bn} (우연 수준 {ok_rows[0].chance * 100:.0f}%)")
+
+    def _apply_cmp_row(self, row: int, _col: int = 0):
+        if row >= len(self.cmp_rows):
+            return
+        name, cfg, _ = self.cmp_rows[row]
+        self._apply_cfg(cfg)
+        self.log(f"설정 적용: {name} → '학습 + 교차검증'으로 모델을 만드세요")
+
+    def _apply_cfg(self, cfg: PipelineConfig):
+        widgets = [*self.ch_boxes, self.ck_hp, self.sp_hp, self.ck_notch, self.cb_notch, self.cb_spatial, self.ck_bp,
+                   self.sp_lo, self.sp_hi, self.ck_art, self.sp_art, self.cb_feat, self.le_bands, self.sp_win, self.sp_lam]
+        for wdg in widgets:
+            wdg.blockSignals(True)
+        for i, cb in enumerate(self.ch_boxes):
+            cb.setChecked(i in cfg.chans)
+        self.ck_hp.setChecked(cfg.hp); self.sp_hp.setValue(cfg.hp_freq)
+        self.ck_notch.setChecked(cfg.notch); self.cb_notch.setCurrentIndex(0 if cfg.notch_freq == 60 else 1)
+        self.cb_spatial.setCurrentIndex(self.cb_spatial.findData(cfg.spatial))
+        self.ck_bp.setChecked(cfg.bandpass); self.sp_lo.setValue(cfg.bp_lo); self.sp_hi.setValue(cfg.bp_hi)
+        self.ck_art.setChecked(cfg.artifact); self.sp_art.setValue(cfg.art_thr)
+        self.cb_feat.setCurrentIndex(self.cb_feat.findData(cfg.feature))
+        self.le_bands.setText(", ".join(f"{a:g}-{b:g}" for a, b in cfg.bands))
+        self.sp_win.setValue(cfg.win); self.sp_lam.setValue(cfg.shrinkage)
+        for wdg in widgets:
+            wdg.blockSignals(False)
+        self._settings_changed()
 
     def _erd(self):
         if len(self.rec.task_trials) < 4:
@@ -1136,6 +1200,7 @@ class MainWindow(QMainWindow):
         who = f" · 피험자 {meta['subject']}" if meta.get("subject") else ""
         task = f" · {meta['task']}" if meta.get("task") else ""
         self.log(f"불러옴: {Path(path).name} · {self.rec.duration:.0f} s, {len(self.rec.trials)} trials{who}{task}")
+        QTimer.singleShot(200, lambda: self._compare(auto=True))
         self._update_ui()
 
     def _clear(self):
@@ -1173,7 +1238,7 @@ class MainWindow(QMainWindow):
         self.btn_export.setEnabled(not busy and bool(self.rec.trials))
         for b in (self.btn_load, self.btn_clear):
             b.setEnabled(not busy)
-        self.le_bands.setEnabled(self.cb_feat.currentData() == "bandpower")
+        self.le_bands.setEnabled(self.cb_feat.currentData() in ("bandpower", "relpower"))
         live = self.mode in ("online", "test")
         self.prob.active = live
         self.prob.update()
