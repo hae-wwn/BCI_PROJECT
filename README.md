@@ -94,8 +94,24 @@ bci_mi.spec         PyInstaller 설정
 
 ## 개발 · 수정 흐름
 - 브랜치에서 수정 → PR → Actions가 테스트 + Windows exe 빌드 + **빌드된 exe 자가 테스트(`--selftest`)** → 머지
-- 배포: `git tag v0.2.0 && git push --tags` → Releases에 `BCI_MI-windows.zip`
 - 로컬 테스트: `python -m pytest -q`
+
+## 배포 · 업데이트
+exe = **런타임**(Python·numpy·scipy·Qt, ~100 MB) + **코드**(`bci/`, 수백 KB). 코드만 바뀌면 앱이 작은 zip만 받아 교체합니다.
+
+배포 절차:
+1. `bci/__init__.py`의 `__version__`을 올림 (예: `0.2.0`)
+2. `requirements.txt`를 바꿨다면 `run_gui.py`의 `RUNTIME`도 +1 (전체 exe 재설치 필요)
+3. `git tag v0.2.0 && git push origin v0.2.0`
+4. Actions가 Release에 `BCI_MI-windows.zip`(전체) + `bci-code-r<RUNTIME>.zip`(코드) + `.sha256` 업로드
+
+앱 쪽 동작:
+- 시작 시 GitHub Releases의 최신 버전 확인 (메뉴 `도움말 → 업데이트 확인`으로도 가능)
+- 같은 RUNTIME의 코드 zip이 있으면 → 받아서 `%LOCALAPPDATA%\BCI_MI\updates`에 저장 → **다시 시작하면 적용**
+- RUNTIME이 바뀐 릴리스면 → 릴리스 페이지를 열어 전체 exe를 받도록 안내
+- 받은 코드가 import 단계에서 실패하면 자동으로 exe에 들어 있던 코드로 복귀.
+  수동 복귀: `도움말 → 기본 버전으로 되돌리기` 또는 `BCI_MI.exe --reset-updates`
+- 업데이트 확인에는 **저장소가 public**이어야 합니다 (private 저장소의 Release는 로그인 없이 받을 수 없음)
 
 ## 주의
 - C3/C4 두 채널 기준 실제 정확도는 보통 60–80%이며 개인차가 큽니다 (BCI illiteracy).
