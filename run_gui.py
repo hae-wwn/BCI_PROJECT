@@ -68,7 +68,7 @@ def load_code_update() -> str:
     finder = activate_zip(str(path))
     try:
         import bci as new_bci                    # verify the update imports cleanly
-        import bci.gui                           # noqa: F401
+        import bci.gui.main_window               # noqa: F401
         if str(path) not in (new_bci.__file__ or ""):
             raise ImportError("update not picked up")
         return f"update {new_bci.__version__}"

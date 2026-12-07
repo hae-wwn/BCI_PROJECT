@@ -1,3 +1,9 @@
-from .main_window import MainWindow, main
+"""GUI package. Imported lazily so that non-GUI parts (e.g. bci.gui.sound) load without Qt."""
 
-__all__ = ["MainWindow", "main"]
+
+def main():
+    from .main_window import main as _main
+    _main()
+
+
+__all__ = ["main"]
