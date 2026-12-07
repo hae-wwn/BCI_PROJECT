@@ -5,6 +5,7 @@ from dataclasses import dataclass
 
 import numpy as np
 from scipy.linalg import eigh
+from scipy.signal import detrend
 
 from .config import PipelineConfig
 from .constants import CH_NAMES
@@ -22,8 +23,19 @@ def _logvar(seg: np.ndarray) -> np.ndarray:
     return np.log(seg.var(axis=0) + 1e-9)
 
 
+def is_artifact(seg: np.ndarray, thr: float) -> bool:
+    """|x| > thr after removing each channel's linear trend in the window.
+
+    Detrending keeps slow drift / filter settling from flagging every window,
+    while blinks and electrode pops (fast, large) are still caught.
+    """
+    if len(seg) < 2:
+        return False
+    return bool(np.abs(detrend(seg, axis=0, type="linear")).max() > thr)
+
+
 def window_features(cfg: PipelineConfig, P: Processed, s: int, e: int) -> Window:
-    art = bool(cfg.artifact and np.abs(P.clean[s:e]).max() > cfg.art_thr)
+    art = bool(cfg.artifact and is_artifact(P.clean[s:e], cfg.art_thr))
     if cfg.feature == "csp":
         seg = P.proc[s:e] - P.proc[s:e].mean(axis=0)
         return Window(art, cov=seg.T @ seg / len(seg))
@@ -50,17 +62,20 @@ def feature_names(cfg: PipelineConfig) -> list[str]:
 class CSP:
     """Common Spatial Patterns for two classes (0 = left, 1 = right)."""
 
-    def __init__(self, n_pairs: int = 1):
+    def __init__(self, n_pairs: int = 1, shrink: float = 0.05):
         self.n_pairs = n_pairs
-        self.W: np.ndarray | None = None      # (2m, n_ch), rows are spatial filters
+        self.shrink = shrink                  # covariance shrinkage: keeps CSP stable when channels are
+        self.W: np.ndarray | None = None      # rank-deficient (e.g. CAR) or data are few. Rows = filters
 
     def fit(self, covs: list[np.ndarray], y: np.ndarray) -> "CSP":
         covs = np.array([C / np.trace(C) for C in covs])
         y = np.asarray(y)
         C0, C1 = covs[y == 0].mean(axis=0), covs[y == 1].mean(axis=0)
         n = C0.shape[0]
-        reg = 1e-10 * np.trace(C0 + C1) / n * np.eye(n)
-        vals, vecs = eigh(C1, C0 + C1 + reg)            # ascending: last = max var for class 1 (right)
+        a = self.shrink
+        C0 = (1 - a) * C0 + a * np.trace(C0) / n * np.eye(n)
+        C1 = (1 - a) * C1 + a * np.trace(C1) / n * np.eye(n)
+        vals, vecs = eigh(C1, C0 + C1)                  # ascending: last = max var for class 1 (right)
         order = np.argsort(vals)[::-1]
         m = self.n_pairs
         pick = np.r_[order[:m], order[-m:]]
@@ -69,5 +84,5 @@ class CSP:
         return self
 
     def transform(self, C: np.ndarray) -> np.ndarray:
-        v = np.einsum("ij,jk,ik->i", self.W, C, self.W)
-        return np.log(v / v.sum() + 1e-12)
+        v = np.maximum(np.einsum("ij,jk,ik->i", self.W, C, self.W), 1e-12)
+        return np.log(v / v.sum())
