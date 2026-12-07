@@ -15,6 +15,7 @@ from .pipeline import offline_cache
 
 STEP_S = 0.25        # sliding-window step inside a trial (s)
 START_S = 0.5        # skip reaction time after cue onset (s)
+BASE_S = (-1.5, -0.1)  # pre-cue baseline for 'relpower' (ERD-like) features (s)
 
 
 @dataclass
@@ -36,6 +37,14 @@ def build_dataset(rec, cfg: PipelineConfig) -> list[TrialWindows]:
     for t in rec.task_trials:                      # left/right only; rest (baseline) is not a decoder class
         end = min(t.onset + round(t.dur * fs), rec.n)
         wins = [window_features(cfg, P, e - W, e) for e in range(t.onset + s0 + W, end + 1, step)]
+        if cfg.feature == "relpower":            # log power relative to this trial's pre-cue baseline
+            b0, b1 = t.onset + round(BASE_S[0] * fs), t.onset + round(BASE_S[1] * fs)
+            if b0 < 0:
+                continue
+            base = window_features(cfg, P, b0, b1)
+            for w in wins:
+                w.v = w.v - base.v
+                w.art = w.art or base.art
         if wins:
             out.append(TrialWindows(t.cls, wins))
     return out
@@ -146,25 +155,32 @@ def train(rec, cfg: PipelineConfig) -> Model:
     return model
 
 
+_MB = ((8.0, 13.0), (13.0, 30.0))
+_FB5 = ((8.0, 12.0), (12.0, 16.0), (16.0, 20.0), (20.0, 24.0), (24.0, 30.0))
+_ON = dict(hp=True, notch=True, bandpass=True, bp_lo=8.0, bp_hi=30.0, artifact=True, win=2.0)
+_C34 = (1, 3)
+
+# Ready-made configurations for left/right decoding (all: HP 0.5 Hz, notch, BP 8–30, artifact rejection, 2 s window)
 COMPARE_PRESETS = [
-    ("① 전처리 없음 · log-var", dict(hp=False, notch=False, spatial="none", bandpass=False, artifact=False, feature="logvar")),
-    ("② + 고역통과 · 노치", dict(hp=True, notch=True, spatial="none", bandpass=False, artifact=False, feature="logvar")),
-    ("③ + 대역통과 8–30", dict(hp=True, notch=True, spatial="none", bandpass=True, bp_lo=8, bp_hi=30, artifact=False, feature="logvar")),
-    ("④ + μ/β 대역별 파워", dict(hp=True, notch=True, spatial="none", bandpass=True, bp_lo=8, bp_hi=30, artifact=False,
-                             feature="bandpower", bands=((8, 13), (13, 30)))),
-    ("⑤ + CAR", dict(hp=True, notch=True, spatial="car", bandpass=True, bp_lo=8, bp_hi=30, artifact=False,
-                     feature="bandpower", bands=((8, 13), (13, 30)))),
-    ("⑥ + 아티팩트 제외", dict(hp=True, notch=True, spatial="car", bandpass=True, bp_lo=8, bp_hi=30, artifact=True,
-                          feature="bandpower", bands=((8, 13), (13, 30)))),
-    ("⑦ CAR + 8–30 + CSP", dict(hp=True, notch=True, spatial="car", bandpass=True, bp_lo=8, bp_hi=30, artifact=True, feature="csp")),
+    ("기준: 전처리 없음 · C3/C4", dict(chans=_C34, hp=False, notch=False, spatial="none", bandpass=False, artifact=False,
+                                   feature="logvar", win=2.0)),
+    ("C3/C4 · 대역파워 · 공간필터 없음", dict(_ON, chans=_C34, spatial="none", feature="bandpower", bands=_MB)),
+    ("C3/C4 · 대역파워 · CAR", dict(_ON, chans=_C34, spatial="car", feature="bandpower", bands=_MB)),
+    ("C3/C4 · 대역파워 · Laplacian", dict(_ON, chans=_C34, spatial="lap", feature="bandpower", bands=_MB)),
+    ("C3/C4 · 기준선 대비 · 없음", dict(_ON, chans=_C34, spatial="none", feature="relpower", bands=_MB)),
+    ("C3/C4 · 기준선 대비 · CAR", dict(_ON, chans=_C34, spatial="car", feature="relpower", bands=_MB)),
+    ("C3/C4 · 기준선 대비 · Laplacian", dict(_ON, chans=_C34, spatial="lap", feature="relpower", bands=_MB)),
+    ("C3/C4 · 세부대역 5개 · Laplacian", dict(_ON, chans=_C34, spatial="lap", feature="bandpower", bands=_FB5)),
+    ("C3/C4 · 세부대역 5개 · 기준선 대비 · CAR", dict(_ON, chans=_C34, spatial="car", feature="relpower", bands=_FB5)),
+    ("C3/Cz/C4/Pz · CSP", dict(_ON, chans=(1, 2, 3, 4), spatial="none", feature="csp")),
+    ("8채널 · CSP", dict(_ON, chans=tuple(range(8)), spatial="none", feature="csp")),
+    ("8채널 · CSP · CAR", dict(_ON, chans=tuple(range(8)), spatial="car", feature="csp")),
 ]
 
 
 def compare_pipelines(rec, base: PipelineConfig) -> list[tuple[str, PipelineConfig, CVResult | str]]:
     rows = []
-    presets = [(n, base.with_(**kw)) for n, kw in COMPARE_PRESETS]
-    if len(base.chans) < 2:
-        presets = [p for p in presets if p[1].feature != "csp"]
+    presets = [(n, base.with_(**{**kw, "art_thr": base.art_thr, "notch_freq": base.notch_freq})) for n, kw in COMPARE_PRESETS]
     presets.append(("★ 현재 설정", base))
     for name, cfg in presets:
         try:
