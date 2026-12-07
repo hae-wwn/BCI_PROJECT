@@ -19,6 +19,9 @@ from .config import PipelineConfig
 from .constants import FS, N_EEG
 
 
+ART_BAND = (1.0, 40.0)   # Hz; artifact detection band: no slow sway (<1 Hz), no residual mains (>40 Hz)
+
+
 class SosFilter:
     """Stateful multi-channel second-order-sections filter."""
 
@@ -44,6 +47,7 @@ class Processed:
     clean: np.ndarray            # after HP / notch / spatial filter, (n, nc)
     proc: np.ndarray             # after band-pass, (n, nc)
     fb: list[np.ndarray]         # per sub-band (bandpower feature only), each (n, nc)
+    art: np.ndarray | None = None  # clean band-passed 1–40 Hz: used for artifact detection
 
 
 class Pipeline:
@@ -55,6 +59,7 @@ class Pipeline:
         self.notch = SosFilter(tf2sos(*iirnotch(cfg.notch_freq, 30.0, fs)), N_EEG) if cfg.notch else None
         self.bp = SosFilter(bandpass_sos(cfg.bp_lo, cfg.bp_hi, fs), nc) if cfg.bandpass else None
         self.fb = [SosFilter(bandpass_sos(lo, hi, fs), nc) for lo, hi in cfg.bands] if cfg.feature == "bandpower" else []
+        self.art_lp = SosFilter(bandpass_sos(*ART_BAND, fs), nc)
 
     def process(self, x: np.ndarray) -> Processed:
         x = np.asarray(x, dtype=float)
@@ -80,7 +85,7 @@ class Pipeline:
             clean = x[:, c].copy()
         proc = self.bp(clean) if self.bp else clean
         fb = [f(proc) for f in self.fb]
-        return Processed(clean, proc, fb)
+        return Processed(clean, proc, fb, self.art_lp(clean))
 
 
 def process_offline(data: np.ndarray, cfg: PipelineConfig, fs: float = FS) -> Processed:
