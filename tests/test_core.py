@@ -77,6 +77,13 @@ def test_cv_above_chance_on_simulated(rec, feature):
     assert cv.acc >= cv.chance          # significantly above 50 %
 
 
+@pytest.mark.parametrize("spatial", ["car", "none", "lap", "cz"])
+def test_csp_all_eight_channels(rec, spatial):
+    # CAR makes the 8-channel covariance rank-deficient; CSP must still work
+    cv = cross_validate(rec, PipelineConfig(chans=tuple(range(8)), spatial=spatial, feature="csp", win=2.0))
+    assert np.isfinite(cv.acc) and cv.acc >= cv.chance
+
+
 def test_unpreprocessed_is_worse(rec):
     raw = cross_validate(rec, PipelineConfig(hp=False, notch=False, spatial="none", bandpass=False, artifact=False, feature="logvar"))
     good = cross_validate(rec, PipelineConfig())
