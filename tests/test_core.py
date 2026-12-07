@@ -22,7 +22,7 @@ def frame(counter: int) -> bytes:
 @pytest.fixture(scope="module")
 def rec():
     # seeded -> deterministic; 25 trials/class is enough for stable effects
-    return simulate_session(25, fix=1.5, cue_dur=4.0, rest=(1.0, 1.5), seed=0)
+    return simulate_session(25, fix=1.5, cue_dur=4.0, rest=(1.0, 1.5), seed=0, baseline=0)
 
 
 def test_unicorn_parser_decodes_example_and_resyncs():
@@ -73,7 +73,7 @@ def test_chance_level():
 @pytest.mark.parametrize("feature", ["bandpower", "logvar", "csp"])
 def test_cv_above_chance_on_simulated(rec, feature):
     cv = cross_validate(rec, PipelineConfig(feature=feature))
-    assert cv.n_used == 50
+    assert cv.n_used == 50                 # rest (baseline) is not a decoder class
     assert cv.acc >= cv.chance          # significantly above 50 %
 
 
@@ -131,3 +131,19 @@ def test_loads_html_version_file():
     from pathlib import Path
     r = Recording.load(Path(__file__).parents[1] / "sample_data" / "sample_simulated_32trials.json")
     assert len(r.trials) == 32 and r.data.shape[1] == 8
+    assert {t.label for t in r.trials} == {1, 2}           # legacy 0/1 -> 1 (left) / 2 (right)
+    assert r.class_counts() == (16, 16)
+
+
+def test_label_scheme_with_baseline(tmp_path):
+    from bci.constants import LEFT, REST, RIGHT
+    rec = simulate_session(4, fix=1.0, cue_dur=2.0, rest=(0.5, 0.5), seed=1, baseline=20)
+    assert rec.trials[0].label == REST and rec.rest_seconds == 20
+    assert {t.label for t in rec.trials[1:]} == {LEFT, RIGHT}
+    for ext in ("npz", "json"):
+        rec.save(tmp_path / f"r.{ext}")
+        r2 = Recording.load(tmp_path / f"r.{ext}")
+        assert [t.label for t in r2.trials] == [t.label for t in rec.trials]   # no legacy shift on v3 files
+    rec.save_csv(tmp_path / "r.csv")
+    m = np.loadtxt(tmp_path / "r.csv", delimiter=",", skiprows=1)[:, -1]
+    assert set(np.unique(m)) == {-1, 0, 1, 2}
