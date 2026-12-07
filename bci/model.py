@@ -1,0 +1,174 @@
+"""Dataset building, model fitting (CSP? + z-score + shrinkage LDA), cross-validation."""
+from __future__ import annotations
+
+from dataclasses import dataclass, field
+
+import numpy as np
+from scipy.stats import binom
+from sklearn.discriminant_analysis import LinearDiscriminantAnalysis
+from sklearn.pipeline import make_pipeline
+from sklearn.preprocessing import StandardScaler
+
+from .config import PipelineConfig
+from .features import CSP, Window, csp_pairs, window_features
+from .pipeline import offline_cache
+
+STEP_S = 0.25        # sliding-window step inside a trial (s)
+START_S = 0.5        # skip reaction time after cue onset (s)
+
+
+@dataclass
+class TrialWindows:
+    label: int
+    wins: list[Window]
+
+    @property
+    def clean(self) -> list[Window]:
+        return [w for w in self.wins if not w.art]
+
+
+def build_dataset(rec, cfg: PipelineConfig) -> list[TrialWindows]:
+    cfg.validate()
+    P = offline_cache.get(rec, cfg)
+    fs = rec.fs
+    W, step, s0 = round(cfg.win * fs), round(STEP_S * fs), round(START_S * fs)
+    out = []
+    for t in rec.trials:
+        end = min(t.onset + round(t.dur * fs), rec.n)
+        wins = [window_features(cfg, P, e - W, e) for e in range(t.onset + s0 + W, end + 1, step)]
+        if wins:
+            out.append(TrialWindows(t.label, wins))
+    return out
+
+
+@dataclass
+class Model:
+    cfg: PipelineConfig
+    csp: CSP | None
+    clf: object                       # sklearn pipeline (scaler + LDA)
+    cv: "CVResult | None" = None
+
+    def features(self, w: Window) -> np.ndarray:
+        return self.csp.transform(w.cov) if self.csp is not None else w.v
+
+    def decision(self, w: Window) -> float:
+        """> 0 -> right arm, < 0 -> left arm (LDA log-odds)."""
+        return float(self.clf.decision_function(self.features(w)[None, :])[0])
+
+    def prob_right(self, w: Window) -> float:
+        return float(1.0 / (1.0 + np.exp(-self.decision(w))))
+
+
+def fit_model(cfg: PipelineConfig, trials: list[TrialWindows]) -> Model:
+    wins, y = [], []
+    for t in trials:
+        for w in t.clean:
+            wins.append(w)
+            y.append(t.label)
+    y = np.array(y)
+    if (y == 0).sum() < 2 or (y == 1).sum() < 2:
+        raise ValueError("아티팩트 제외 후 클래스별 데이터가 부족합니다")
+    csp = CSP(csp_pairs(cfg)).fit([w.cov for w in wins], y) if cfg.feature == "csp" else None
+    m = Model(cfg, csp, None)
+    X = np.array([m.features(w) for w in wins])
+    m.clf = make_pipeline(StandardScaler(), LinearDiscriminantAnalysis(solver="lsqr", shrinkage=cfg.shrinkage))
+    m.clf.fit(X, y)
+    return m
+
+
+@dataclass
+class CVResult:
+    acc: float                 # trial-level (mean decision over windows)
+    win_acc: float             # window-level (closer to real-time behaviour)
+    cm: np.ndarray             # rows = true (L, R), cols = predicted
+    n_used: int
+    n_total: int
+    art_frac: float
+    n_left: int
+    n_right: int
+    chance: float = 0.5
+    trials: list = field(default_factory=list, repr=False)
+
+    @property
+    def significant(self) -> bool:
+        return self.acc >= self.chance
+
+
+def chance_level(n: int, alpha: float = 0.05) -> float:
+    """Smallest accuracy significantly above 50 % (one-sided binomial test)."""
+    if n <= 0:
+        return 1.0
+    for k in range(n + 1):
+        if binom.sf(k - 1, n, 0.5) <= alpha:
+            return k / n
+    return 1.0
+
+
+def cross_validate(rec, cfg: PipelineConfig, k: int = 5, seed: int = 7) -> CVResult:
+    T = build_dataset(rec, cfg)
+    usable = [t for t in T if t.clean]
+    n_win = sum(len(t.wins) for t in T)
+    n_art = sum(len(t.wins) - len(t.clean) for t in T)
+    n_l = sum(t.label == 0 for t in usable)
+    n_r = len(usable) - n_l
+    if n_l < 3 or n_r < 3:
+        raise ValueError(f"사용 가능한 trial이 부족합니다 (L{n_l} / R{n_r}, 클래스당 3 이상 필요)")
+    k = min(k, n_l, n_r)
+    rng = np.random.default_rng(seed)
+    fold = {}
+    for lab in (0, 1):
+        idx = [i for i, t in enumerate(usable) if t.label == lab]
+        rng.shuffle(idx)
+        for j, i in enumerate(idx):
+            fold[i] = j % k
+    ok = ok_w = n_w = 0
+    cm = np.zeros((2, 2), dtype=int)
+    for f in range(k):
+        model = fit_model(cfg, [t for i, t in enumerate(usable) if fold[i] != f])
+        for i, t in enumerate(usable):
+            if fold[i] != f:
+                continue
+            X = np.array([model.features(w) for w in t.clean])
+            d = model.clf.decision_function(X)
+            pred = int(d.mean() > 0)
+            ok += pred == t.label
+            cm[t.label, pred] += 1
+            ok_w += int(((d > 0).astype(int) == t.label).sum())
+            n_w += len(d)
+    return CVResult(ok / len(usable), ok_w / n_w, cm, len(usable), len(rec.trials),
+                    n_art / n_win if n_win else 0.0, n_l, n_r, chance_level(len(usable)), usable)
+
+
+def train(rec, cfg: PipelineConfig) -> Model:
+    cv = cross_validate(rec, cfg)
+    model = fit_model(cfg, cv.trials)
+    model.cv = cv
+    return model
+
+
+COMPARE_PRESETS = [
+    ("① 전처리 없음 · log-var", dict(hp=False, notch=False, spatial="none", bandpass=False, artifact=False, feature="logvar")),
+    ("② + 고역통과 · 노치", dict(hp=True, notch=True, spatial="none", bandpass=False, artifact=False, feature="logvar")),
+    ("③ + 대역통과 8–30", dict(hp=True, notch=True, spatial="none", bandpass=True, bp_lo=8, bp_hi=30, artifact=False, feature="logvar")),
+    ("④ + μ/β 대역별 파워", dict(hp=True, notch=True, spatial="none", bandpass=True, bp_lo=8, bp_hi=30, artifact=False,
+                             feature="bandpower", bands=((8, 13), (13, 30)))),
+    ("⑤ + CAR", dict(hp=True, notch=True, spatial="car", bandpass=True, bp_lo=8, bp_hi=30, artifact=False,
+                     feature="bandpower", bands=((8, 13), (13, 30)))),
+    ("⑥ + 아티팩트 제외", dict(hp=True, notch=True, spatial="car", bandpass=True, bp_lo=8, bp_hi=30, artifact=True,
+                          feature="bandpower", bands=((8, 13), (13, 30)))),
+    ("⑦ CAR + 8–30 + CSP", dict(hp=True, notch=True, spatial="car", bandpass=True, bp_lo=8, bp_hi=30, artifact=True, feature="csp")),
+]
+
+
+def compare_pipelines(rec, base: PipelineConfig) -> list[tuple[str, PipelineConfig, CVResult | str]]:
+    rows = []
+    presets = [(n, base.with_(**kw)) for n, kw in COMPARE_PRESETS]
+    if len(base.chans) < 2:
+        presets = [p for p in presets if p[1].feature != "csp"]
+    presets.append(("★ 현재 설정", base))
+    for name, cfg in presets:
+        try:
+            rows.append((name, cfg, cross_validate(rec, cfg)))
+        except Exception as e:  # noqa: BLE001 - shown to the user
+            rows.append((name, cfg, str(e)))
+    return rows
