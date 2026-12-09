@@ -3,6 +3,7 @@
     left  : one low tone        "boo—"   (392 Hz, 350 ms)
     right : two high tones      "bi-bi"  (988 Hz, 2 x 110 ms)
     stop  : one short soft tone "tok"    (660 Hz, 80 ms)
+    rest  : falling two-tone            (523 -> 392 Hz)
 
 Tones are synthesised (sine + fade in/out, no clicks) and played with the Windows
 PlaySound API through ctypes, which every runtime already contains. (winsound is
@@ -25,6 +26,7 @@ TONES = {
     "left": [(392, 350)],
     "right": [(988, 110), (None, 80), (988, 110)],
     "stop": [(660, 80)],
+    "rest": [(523, 140), (None, 60), (392, 220)],      # "move nothing" cue (online test, movement/rest)
 }
 
 _cache: dict[str, bytes] = {}
