@@ -45,6 +45,27 @@ class Recording:
             self.n += len(chunk)
             self._data = None
 
+    def extend(self, other: "Recording", gap: float = 5.0) -> None:
+        """Append another recording (e.g. an earlier session) with its trials.
+
+        The other recording is offset so the junction has no DC step, and a short
+        flat gap is inserted so filters settle before its first trial.
+        """
+        if other.fs != self.fs:
+            raise ValueError("샘플링 주파수가 다른 녹화는 합칠 수 없습니다")
+        d = other.data
+        if not len(d):
+            return
+        last = self.data[-1] if self.n else d[0]
+        d = d - d[0] + last
+        if self.n and gap > 0:
+            self.append(np.repeat(last[None, :], round(gap * self.fs), axis=0))
+        start = self.n
+        self.append(d)
+        for t in other.trials:
+            self.add_trial(t.onset + start, t.label, t.dur)
+        self.meta.setdefault("merged", []).append(other.meta.get("saved_at") or other.meta.get("subject") or "file")
+
     @property
     def data(self) -> np.ndarray:
         if self._data is None:
