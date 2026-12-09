@@ -142,8 +142,7 @@ class MainWindow(QMainWindow):
     def __init__(self):
         super().__init__()
         self.active_code = os.environ.get("BCI_ACTIVE_CODE", "source")
-        self.setWindowTitle(f"Unicorn EEG · 왼팔/오른팔 움직임 의도 디코딩  v{__version__}"
-                            + ("  (업데이트 적용됨)" if self.active_code.startswith("update") else ""))
+        self.setWindowTitle(f"Unicorn EEG · 왼손/오른손 움직임 의도 디코딩  v{__version__}")
         scr = QApplication.primaryScreen().availableGeometry() if QApplication.primaryScreen() else None
         w, h = (scr.width(), scr.height()) if scr else (1500, 950)
         self.resize(min(1500, int(w * 0.95)), min(950, int(h * 0.92)))
