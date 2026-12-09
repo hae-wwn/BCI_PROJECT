@@ -155,3 +155,16 @@ def test_relpower_and_presets(rec):
     assert cv.n_used > 40 and cv.acc >= cv.chance
     rows = compare_pipelines(rec, PipelineConfig())
     assert len(rows) >= 12 and all(not isinstance(r, str) for _, _, r in rows)
+
+
+def test_movement_vs_rest_target():
+    from bci.model import build_dataset
+    rec = simulate_session(15, fix=3.0, cue_dur=4.0, rest=(3.0, 4.0), seed=4, baseline=30)
+    cfg = PipelineConfig(target="move", win=2.0)
+    T = build_dataset(rec, cfg)
+    n_rest, n_move = sum(t.label == 0 for t in T), sum(t.label == 1 for t in T)
+    assert n_move == 30 and n_rest >= 30                 # pre-cue rest per trial + baseline chunks
+    cv = cross_validate(rec, cfg)
+    assert cv.acc >= cv.chance
+    m = train(rec, cfg.with_(feature="relpower"))
+    assert m.cfg.feature == "bandpower" and m.cfg.classes == ("가만히", "움직임")
