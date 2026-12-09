@@ -30,13 +30,14 @@ from ..features import feature_names, window_features
 from ..model import compare_pipelines, train
 from ..pipeline import Pipeline, Processed, offline_cache
 from ..quality import BAD, LEVEL_NAME, WARN, QualityMonitor
-from ..recording import Recording
+from ..recording import Recording, _uid as _rec_uid
 
 C_LEFT, C_RIGHT = "#4f8cff", "#ff7a59"
 TRACE_COLORS = ["#9fb4ff", "#ffb59f", "#9fe3c4", "#e6c27a", "#c9a0ff", "#7fd6e6", "#ff9fd0", "#cfcfcf"]
 
 STYLE = """
-QWidget { background:#0e1014; color:#e7e9ef; font-size:12.5px; }
+QWidget { background:#0e1014; color:#e7e9ef; font-size:12.5px;
+          font-family:"Malgun Gothic","맑은 고딕","Dotum","돋움","Apple SD Gothic Neo","Noto Sans CJK KR",sans-serif; }
 QGroupBox { border:1px solid #262b36; border-radius:8px; margin-top:14px; padding:8px 8px 6px 8px; font-weight:600; }
 QGroupBox::title { subcontrol-origin: margin; left:10px; padding:0 4px; color:#c9cdd8; }
 QPushButton { background:#222736; border:1px solid #2f3546; border-radius:6px; padding:6px 10px; }
@@ -454,9 +455,13 @@ class MainWindow(QMainWindow):
         f.addRow(self.lb_conn_help)
         h2 = QHBoxLayout()
         self.btn_save, self.btn_load, self.btn_clear = QPushButton("전체 저장"), QPushButton("불러오기"), QPushButton("초기화")
+        self.btn_load.setToolTip("녹화 파일을 열어 새로 시작 (여러 개 선택하면 합쳐서 불러옴)")
+        self.btn_add = QPushButton("추가로 불러오기")
+        self.btn_add.setToolTip("지금 데이터 뒤에 다른 녹화(들)를 이어 붙여 함께 학습")
         for b in (self.btn_save, self.btn_load, self.btn_clear):
             h2.addWidget(b)
         f.addRow(h2)
+        f.addRow(self.btn_add)
         self.btn_export = QPushButton("학습 데이터 내보내기 (공유용)")
         self.btn_export.setToolTip("캘리브레이션 구간의 raw 8채널 + 큐 라벨만 잘라 .npz로 저장합니다.\n"
                                    "조원은 '불러오기'로 열어 헤드셋 없이 ERD 분석·학습·전처리 비교를 할 수 있어요.\n"
@@ -748,7 +753,8 @@ class MainWindow(QMainWindow):
         self.btn_conn.clicked.connect(self._toggle_connect)
         self.btn_save.clicked.connect(self._save)
         self.btn_export.clicked.connect(lambda: self._export(auto=False))
-        self.btn_load.clicked.connect(self._load)
+        self.btn_load.clicked.connect(lambda: self._load(add=False))
+        self.btn_add.clicked.connect(lambda: self._load(add=True))
         self.btn_clear.clicked.connect(self._clear)
         self.btn_calib.clicked.connect(lambda: self._start_paradigm("calib"))
         self.btn_test.clicked.connect(lambda: self._start_paradigm("test"))
@@ -1380,17 +1386,27 @@ class MainWindow(QMainWindow):
             QMessageBox.information(self, "내보내기 완료", f"{path}\n\n{seg.duration:.0f} s · L{nL}/R{nR} · {size:.1f} MB\n"
                                     "이 파일을 조원에게 공유하면 '불러오기'로 열 수 있습니다.")
 
-    def _load(self):
-        path, _ = QFileDialog.getOpenFileName(self, "녹화 불러오기", str(self.data_dir()), "Recording (*.npz *.json)")
-        if not path:
+    def _load(self, add: bool = False):
+        paths, _ = QFileDialog.getOpenFileNames(self, "녹화 추가로 불러오기" if add else "녹화 불러오기",
+                                                str(self.data_dir()), "Recording (*.npz *.json)")
+        if not paths:
             return
         if self.connected():
             self._disconnect()
         try:
-            self.rec = Recording.load(path, default_dur=self.sp_cue.value())
+            recs = [Recording.load(p, default_dur=self.sp_cue.value()) for p in paths]
         except Exception as e:  # noqa: BLE001
             self._err(f"불러오기 실패: {e}")
             return
+        if add and self.rec.n:
+            for r in recs:
+                self.rec.extend(r)
+            self.rec.uid = next(_rec_uid)
+        else:
+            self.rec = recs[0]
+            for r in recs[1:]:
+                self.rec.extend(r)
+        path = paths[0] if len(paths) == 1 else f"{len(paths)}개 파일"
         offline_cache.clear()
         self.model = None
         self.online = None
@@ -1398,7 +1414,10 @@ class MainWindow(QMainWindow):
         meta = self.rec.meta
         who = f" · 피험자 {meta['subject']}" if meta.get("subject") else ""
         task = f" · {meta['task']}" if meta.get("task") else ""
-        self.log(f"불러옴: {Path(path).name} · {self.rec.duration:.0f} s, {len(self.rec.trials)} trials{who}{task}")
+        nL, nR = self.rec.class_counts()
+        self.log(f"{'추가로 ' if add else ''}불러옴: {Path(path).name} · 합계 {self.rec.duration:.0f} s, L{nL}/R{nR}{who}{task}")
+        if len(paths) > 1 or add:
+            self.log("참고: 다른 세션을 합치면 데이터는 늘지만 헤드셋 착용 상태가 달라 정확도가 오히려 떨어질 수도 있어요.")
         QTimer.singleShot(200, lambda: self._compare(auto=True))
         self._update_ui()
 
@@ -1435,7 +1454,7 @@ class MainWindow(QMainWindow):
         self.btn_test.setEnabled(conn and self.model is not None and not busy)
         self.btn_stop.setEnabled(self.mode in ("calib", "test"))
         self.btn_export.setEnabled(not busy and bool(self.rec.trials))
-        for b in (self.btn_load, self.btn_clear):
+        for b in (self.btn_load, self.btn_clear, self.btn_add):
             b.setEnabled(not busy)
         self.le_bands.setEnabled(self.cb_feat.currentData() in ("bandpower", "relpower"))
         live = self.mode in ("online", "test", "app") or (self.app.running and self.ck_kb.isChecked())
@@ -1457,9 +1476,25 @@ class MainWindow(QMainWindow):
         super().closeEvent(ev)
 
 
+UI_FONTS = ["Malgun Gothic", "맑은 고딕", "Dotum", "돋움", "Apple SD Gothic Neo", "Noto Sans CJK KR"]
+
+
+def apply_font(app):
+    """Korean UI font: 맑은 고딕 -> 돋움 -> platform fallbacks (instead of Qt's default 굴림)."""
+    from PySide6.QtGui import QFontDatabase
+    have = set(QFontDatabase.families())
+    fams = [f for f in UI_FONTS if f in have] or UI_FONTS
+    font = QFont()
+    font.setFamilies(fams)
+    font.setPointSizeF(9.5)
+    app.setFont(font)
+    pg.setConfigOptions(antialias=True)
+
+
 def main():
     import sys
     app = QApplication(sys.argv)
+    apply_font(app)
     app.setStyleSheet(STYLE)
     w = MainWindow()
     w.show()
