@@ -8,6 +8,7 @@ from .constants import CH_NAMES
 SPATIAL_FILTERS = {"none": "없음", "car": "CAR", "lap": "Laplacian(근사)", "cz": "Cz 재참조"}
 TARGETS = {"lr": "왼손 / 오른손", "move": "움직임 / 가만히"}
 TARGET_CLASSES = {"lr": ("왼손", "오른손"), "move": ("가만히", "움직임")}
+ART_MODES = {"auto": "자동 (상위 %)", "fixed": "고정 (μV)", "none": "제외 안 함"}
 FEATURES = {"bandpower": "대역별 log-power", "relpower": "대역별 log-power (기준선 대비)",
             "logvar": "log-variance", "csp": "CSP + log-variance"}
 
@@ -23,8 +24,9 @@ class PipelineConfig:
     bandpass: bool = True
     bp_lo: float = 8.0
     bp_hi: float = 30.0
-    artifact: bool = True
-    art_thr: float = 150.0                   # uV, detrended 1–40 Hz signal
+    art_mode: str = "auto"                   # auto: drop top art_pct % windows | fixed: > art_thr | none
+    art_thr: float = 150.0                   # uV, detrended 1–40 Hz signal (fixed mode)
+    art_pct: float = 10.0                    # % of windows dropped (auto mode)
     feature: str = "bandpower"               # bandpower | relpower | logvar | csp
     bands: tuple[tuple[float, float], ...] = ((8.0, 13.0), (13.0, 30.0))
     win: float = 1.0                         # s, analysis window
@@ -42,6 +44,8 @@ class PipelineConfig:
             raise ValueError(f"unknown spatial filter {self.spatial}")
         if self.feature not in FEATURES:
             raise ValueError(f"unknown feature {self.feature}")
+        if self.art_mode not in ART_MODES:
+            raise ValueError(f"unknown artifact mode {self.art_mode}")
         if self.target not in TARGETS:
             raise ValueError(f"unknown target {self.target}")
 
@@ -51,6 +55,10 @@ class PipelineConfig:
         if self.target == "move" and self.feature == "relpower":
             return replace(self, feature="bandpower")
         return self
+
+    @property
+    def artifact(self) -> bool:
+        return self.art_mode != "none"
 
     @property
     def classes(self) -> tuple[str, str]:
@@ -67,6 +75,8 @@ class PipelineConfig:
         d = dict(d)
         d["chans"] = tuple(d.get("chans", (1, 3)))
         d["bands"] = tuple(tuple(b) for b in d.get("bands", ((8, 13), (13, 30))))
+        if "art_mode" not in d and "artifact" in d:          # pre-0.4.3 settings
+            d["art_mode"] = "fixed" if d["artifact"] else "none"
         return cls(**{k: v for k, v in d.items() if k in cls.__dataclass_fields__})
 
     def describe(self) -> str:
@@ -79,8 +89,10 @@ class PipelineConfig:
             s.append(SPATIAL_FILTERS[self.spatial])
         if self.bandpass:
             s.append(f"BP {self.bp_lo:g}–{self.bp_hi:g}")
-        if self.artifact:
+        if self.art_mode == "fixed":
             s.append(f"art>{self.art_thr:g}μV")
+        elif self.art_mode == "auto":
+            s.append(f"art 상위 {self.art_pct:g}%")
         if self.feature in ("bandpower", "relpower"):
             s.append(("ERD " if self.feature == "relpower" else "band-power ") + ",".join(f"{a:g}–{b:g}" for a, b in self.bands))
         else:

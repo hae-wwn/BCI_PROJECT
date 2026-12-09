@@ -10,7 +10,7 @@ from sklearn.pipeline import make_pipeline
 from sklearn.preprocessing import StandardScaler
 
 from .config import PipelineConfig
-from .features import CSP, Window, csp_pairs, window_features
+from .features import CSP, Window, art_threshold, csp_pairs, window_features
 from .pipeline import offline_cache
 
 STEP_S = 0.25        # sliding-window step inside a trial (s)
@@ -28,11 +28,29 @@ class TrialWindows:
         return [w for w in self.wins if not w.art]
 
 
-def build_dataset(rec, cfg: PipelineConfig) -> list[TrialWindows]:
+class Dataset(list):
+    """list[TrialWindows] + the artifact threshold (uV) that was applied to it."""
+    art_thr: float = float("inf")
+
+
+def mark_artifacts(T: list[TrialWindows], cfg: PipelineConfig) -> Dataset:
+    thr = art_threshold((w.peak for t in T for w in t.wins), cfg)
+    for t in T:
+        for w in t.wins:
+            w.art = w.peak > thr
+    out = Dataset(T)
+    out.art_thr = thr
+    return out
+
+
+def build_dataset(rec, cfg: PipelineConfig) -> Dataset:
     cfg.validate()
     cfg = cfg.effective()
-    if cfg.target == "move":
-        return _build_move_dataset(rec, cfg)
+    T = _build_move_dataset(rec, cfg) if cfg.target == "move" else _build_lr_dataset(rec, cfg)
+    return mark_artifacts(T, cfg)
+
+
+def _build_lr_dataset(rec, cfg: PipelineConfig) -> list[TrialWindows]:
     P = offline_cache.get(rec, cfg)
     fs = rec.fs
     W, step, s0 = round(cfg.win * fs), round(STEP_S * fs), round(START_S * fs)
@@ -47,7 +65,7 @@ def build_dataset(rec, cfg: PipelineConfig) -> list[TrialWindows]:
             base = window_features(cfg, P, b0, b1)
             for w in wins:
                 w.v = w.v - base.v
-                w.art = w.art or base.art
+                w.peak = max(w.peak, base.peak)
         if wins:
             out.append(TrialWindows(t.cls, wins))
     return out
@@ -92,6 +110,10 @@ class Model:
     csp: CSP | None
     clf: object                       # sklearn pipeline (scaler + LDA)
     cv: "CVResult | None" = None
+    art_thr: float = float("inf")     # artifact threshold (uV) resolved on the training data
+
+    def is_artifact(self, w: Window) -> bool:
+        return w.peak > self.art_thr
 
     def features(self, w: Window) -> np.ndarray:
         return self.csp.transform(w.cov) if self.csp is not None else w.v
@@ -130,10 +152,11 @@ class CVResult:
     cm: np.ndarray             # rows = true (L, R), cols = predicted
     n_used: int
     n_total: int
-    art_frac: float
+    art_frac: float            # fraction of windows excluded
     n_left: int
     n_right: int
     chance: float = 0.5
+    art_thr: float = float("inf")   # threshold actually applied (uV)
     trials: list = field(default_factory=list, repr=False)
 
     @property
@@ -185,24 +208,26 @@ def cross_validate(rec, cfg: PipelineConfig, k: int = 5, seed: int = 7) -> CVRes
             n_w[t.label] += len(d)
     win_acc = float(np.mean([ok_w[c] / n_w[c] for c in (0, 1) if n_w[c]]))   # class-balanced
     return CVResult(ok / len(usable), win_acc, cm, len(usable), len(T),
-                    n_art / n_win if n_win else 0.0, n_l, n_r, chance_level(len(usable)), usable)
+                    n_art / n_win if n_win else 0.0, n_l, n_r, chance_level(len(usable)), T.art_thr, usable)
 
 
 def train(rec, cfg: PipelineConfig) -> Model:
     cv = cross_validate(rec, cfg)
     model = fit_model(cfg, cv.trials)
     model.cv = cv
+    model.art_thr = cv.art_thr
     return model
 
 
 _MB = ((8.0, 13.0), (13.0, 30.0))
 _FB5 = ((8.0, 12.0), (12.0, 16.0), (16.0, 20.0), (20.0, 24.0), (24.0, 30.0))
-_ON = dict(hp=True, notch=True, bandpass=True, bp_lo=8.0, bp_hi=30.0, artifact=True, win=2.0)
+_ON = dict(hp=True, notch=True, bandpass=True, bp_lo=8.0, bp_hi=30.0, win=2.0)
 _C34 = (1, 3)
 
-# Ready-made configurations for left/right decoding (all: HP 0.5 Hz, notch, BP 8–30, artifact rejection, 2 s window)
+# Ready-made configurations for left/right decoding (all: HP 0.5 Hz, notch, BP 8–30, 2 s window;
+# artifact handling follows the current setting)
 COMPARE_PRESETS = [
-    ("기준: 전처리 없음 · C3/C4", dict(chans=_C34, hp=False, notch=False, spatial="none", bandpass=False, artifact=False,
+    ("기준: 전처리 없음 · C3/C4", dict(chans=_C34, hp=False, notch=False, spatial="none", bandpass=False, art_mode="none",
                                    feature="logvar", win=2.0)),
     ("C3/C4 · 대역파워 · 공간필터 없음", dict(_ON, chans=_C34, spatial="none", feature="bandpower", bands=_MB)),
     ("C3/C4 · 대역파워 · CAR", dict(_ON, chans=_C34, spatial="car", feature="bandpower", bands=_MB)),
@@ -218,11 +243,23 @@ COMPARE_PRESETS = [
 ]
 
 
+ART_VARIANTS = [
+    ("아티팩트 제외 안 함", dict(art_mode="none")),
+    ("자동 상위 10% 제외", dict(art_mode="auto", art_pct=10.0)),
+    ("고정 150 μV 제외", dict(art_mode="fixed", art_thr=150.0)),
+]
+
+
 def compare_pipelines(rec, base: PipelineConfig) -> list[tuple[str, PipelineConfig, CVResult | str]]:
     rows = []
-    presets = [(n, base.with_(**{**kw, "art_thr": base.art_thr, "notch_freq": base.notch_freq})) for n, kw in COMPARE_PRESETS
+    art = dict(art_mode=base.art_mode, art_thr=base.art_thr, art_pct=base.art_pct)
+    presets = [(n, base.with_(**{**art, **kw, "notch_freq": base.notch_freq})) for n, kw in COMPARE_PRESETS
                if not (base.target == "move" and kw.get("feature") == "relpower")]     # needs a cue -> L/R only
     presets.append(("★ 현재 설정", base))
+    for name, kw in ART_VARIANTS:                  # same pipeline, different artifact handling
+        cfg = base.with_(**kw)
+        if cfg != base:
+            presets.append((f"현재 설정 · {name}", cfg))
     for name, cfg in presets:
         try:
             rows.append((name, cfg, cross_validate(rec, cfg)))
