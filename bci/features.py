@@ -14,33 +14,48 @@ from .pipeline import Processed
 
 @dataclass
 class Window:
-    peak: float                       # max |detrended 1–40 Hz signal| in the window (uV)
+    peak: float                       # max |detrended 1–40 Hz signal| over channels (uV)
     v: np.ndarray | None = None       # feature vector (logvar / bandpower)
     cov: np.ndarray | None = None     # spatial covariance of proc (CSP)
-    art: bool = False                 # excluded as artifact (set by mark_artifacts)
+    art: bool = False                 # majority of channels over threshold -> excluded from training
+    n_bad: int = 0                    # channels over threshold (clipped if not excluded)
 
 
 def _logvar(seg: np.ndarray) -> np.ndarray:
     return np.log(seg.var(axis=0) + 1e-9)
 
 
-def peak_amp(seg: np.ndarray) -> float:
-    """max |x| after removing each channel's linear trend in the window.
+def _abs_detrended(seg: np.ndarray) -> np.ndarray:
+    """|x| after removing each channel's linear trend in the window.
 
     Detrending keeps slow drift / filter settling from inflating every window,
     while blinks and electrode pops (fast, large) are still caught.
     """
     if len(seg) < 2:
-        return 0.0
-    return float(np.abs(detrend(seg, axis=0, type="linear")).max())
+        return np.zeros_like(seg, dtype=float)
+    return np.abs(detrend(seg, axis=0, type="linear"))
+
+
+def channel_peaks(seg: np.ndarray) -> np.ndarray:
+    """Per-channel max |detrended x| (uV)."""
+    return _abs_detrended(seg).max(axis=0) if len(seg) else np.zeros(seg.shape[1])
+
+
+def peak_amp(seg: np.ndarray) -> float:
+    return float(channel_peaks(seg).max()) if seg.size else 0.0
 
 
 def is_artifact(seg: np.ndarray, thr: float) -> bool:
-    return peak_amp(seg) > thr
+    """Majority of channels exceed thr (single-channel input: that channel)."""
+    return majority(channel_peaks(seg) > thr)
+
+
+def majority(bad: np.ndarray) -> bool:
+    return bool(2 * int(np.sum(bad)) > len(bad))
 
 
 def art_threshold(peaks, cfg: PipelineConfig) -> float:
-    """Exclusion threshold (uV) for the given window peaks.
+    """Clip/exclusion threshold (uV) given per-channel window peaks.
 
     fixed: cfg.art_thr | auto: (100 - art_pct)-th percentile of this data | none: inf
     """
@@ -48,24 +63,38 @@ def art_threshold(peaks, cfg: PipelineConfig) -> float:
         return float("inf")
     if cfg.art_mode == "fixed":
         return float(cfg.art_thr)
-    peaks = np.asarray(list(peaks), dtype=float)
+    peaks = [np.ravel(p) for p in peaks]
+    peaks = np.concatenate(peaks) if peaks else np.array([])
     if peaks.size == 0 or cfg.art_pct <= 0:
         return float("inf")
     return float(np.percentile(peaks, 100.0 - min(cfg.art_pct, 99.0)))
 
 
-def window_features(cfg: PipelineConfig, P: Processed, s: int, e: int) -> Window:
+def window_features(cfg: PipelineConfig, P: Processed, s: int, e: int, thr: float = float("inf")) -> Window:
+    """Features of one window.
+
+    Channels whose detrended 1–40 Hz amplitude exceeds thr are clipped: their filtered samples are
+    scaled by thr/|x| wherever |x| > thr, so a blink or pop cannot dominate the band power.
+    If a majority of channels exceed thr the window is flagged (art) and left out of training.
+    """
     src = P.art if P.art is not None else P.clean
-    pk = peak_amp(src[s:e])
+    a = _abs_detrended(src[s:e])
+    chp = a.max(axis=0) if len(a) else np.zeros(src.shape[1])
+    bad = chp > thr
+    gain = np.minimum(1.0, thr / np.maximum(a, 1e-12)) if bad.any() else None
+    clip = (lambda x: x * gain) if gain is not None else (lambda x: x)  # noqa: E731
+    w = Window(float(chp.max()) if chp.size else 0.0, art=majority(bad), n_bad=int(bad.sum()))
     if cfg.feature == "csp":
-        seg = P.proc[s:e] - P.proc[s:e].mean(axis=0)
-        return Window(pk, cov=seg.T @ seg / len(seg))
-    if cfg.feature == "logvar":
-        return Window(pk, v=_logvar(P.proc[s:e]))
-    # bandpower / relpower (relpower: baseline is subtracted by the caller)
-    # bandpower: channel-major order  [ch0-b0, ch0-b1, ch1-b0, ...]
-    v = np.stack([_logvar(f[s:e]) for f in P.fb], axis=1).reshape(-1)
-    return Window(pk, v=v)
+        seg = clip(P.proc[s:e])
+        seg = seg - seg.mean(axis=0)
+        w.cov = seg.T @ seg / len(seg)
+    elif cfg.feature == "logvar":
+        w.v = _logvar(clip(P.proc[s:e]))
+    else:
+        # bandpower / relpower (relpower: baseline is subtracted by the caller)
+        # bandpower: channel-major order  [ch0-b0, ch0-b1, ch1-b0, ...]
+        w.v = np.stack([_logvar(clip(f[s:e])) for f in P.fb], axis=1).reshape(-1)
+    return w
 
 
 def csp_pairs(cfg: PipelineConfig) -> int:
