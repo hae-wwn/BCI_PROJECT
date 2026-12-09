@@ -23,7 +23,7 @@ from .. import __version__, updater
 from . import sound
 from ..acquisition import Simulator, UnicornSerial, list_serial_ports
 from ..analysis import erd_analysis, psd
-from ..config import FEATURES, SPATIAL_FILTERS, TARGETS, PipelineConfig, parse_bands
+from ..config import ART_MODES, FEATURES, SPATIAL_FILTERS, TARGETS, PipelineConfig, parse_bands
 from ..constants import CH_NAMES, FS, LEFT, REST, RIGHT
 from .apps import APPS
 from ..features import feature_names, window_features
@@ -512,12 +512,25 @@ class MainWindow(QMainWindow):
         hb.addWidget(self.sp_hi)
         hb.addWidget(QLabel("Hz"))
         f.addRow(self.ck_bp, hb)
-        self.ck_art = QCheckBox("아티팩트 제외")
-        self.ck_art.setChecked(True)
-        self.ck_art.setToolTip("창 안에서 추세를 뺀 진폭이 기준을 넘으면(깜빡임·움직임·전극 튐) 학습·판정에서 제외")
+        self.cb_art = QComboBox()
+        for k, v in ART_MODES.items():
+            self.cb_art.addItem(v, k)
+        self.cb_art.setToolTip("학습에서 뺄 잡음 창(깜빡임·움직임·전극 튐)을 고르는 기준\n"
+                               "자동: 이 데이터에서 진폭이 가장 큰 상위 N% 창만 제외 → 항상 약 (100−N)%로 학습\n"
+                               "고정: 추세를 뺀 진폭이 μV 기준을 넘는 창 제외\n"
+                               "제외 안 함: 모든 창으로 학습")
+        self.sp_pct = _dspin(10, 1, 50, 1, 0)
+        self.sp_pct.setSuffix(" %")
+        self.sp_pct.setToolTip("진폭 상위 몇 % 창을 제외할지")
         self.sp_art = _dspin(150, 10, 1000, 10, 0)
         self.sp_art.setSuffix(" μV")
-        f.addRow(self.ck_art, self.sp_art)
+        hb = QHBoxLayout()
+        hb.addWidget(self.cb_art, 1)
+        hb.addWidget(self.sp_pct)
+        hb.addWidget(self.sp_art)
+        f.addRow("아티팩트", hb)
+        self.cb_art.currentIndexChanged.connect(self._art_mode_changed)
+        self._art_mode_changed()
         self.ck_hold = QCheckBox("실시간: 잡음 구간 판정 보류")
         self.ck_hold.setChecked(False)
         self.ck_hold.setToolTip("켜면 아티팩트가 감지된 창은 실시간 판정을 건너뜁니다 (앱 정지·'판정 불가').\n"
@@ -733,7 +746,7 @@ class MainWindow(QMainWindow):
         wl.addLayout(hh)
         self.cmp_table = QTableWidget(0, 5)
         self.cmp_rows = []
-        self.cmp_table.setHorizontalHeaderLabels(["조합", "왼/오 정확도", "창 단위", "사용 trial", "설정"])
+        self.cmp_table.setHorizontalHeaderLabels(["조합", "정확도", "창 단위", "trial · 사용 창", "설정"])
         self.cmp_table.horizontalHeader().setStretchLastSection(True)
         self.cmp_table.verticalHeader().setVisible(False)
         self.cmp_table.setEditTriggers(QTableWidget.NoEditTriggers)
@@ -768,11 +781,11 @@ class MainWindow(QMainWindow):
         self.btn_cmp2.clicked.connect(self._compare)
         self.btn_online.clicked.connect(self._toggle_online)
         self.btn_erd.clicked.connect(self._erd)
-        for wdg in (*self.ch_boxes, self.ck_hp, self.ck_notch, self.ck_bp, self.ck_art):
+        for wdg in (*self.ch_boxes, self.ck_hp, self.ck_notch, self.ck_bp):
             wdg.toggled.connect(self._settings_changed)
-        for wdg in (self.sp_hp, self.sp_lo, self.sp_hi, self.sp_art, self.sp_win, self.sp_lam):
+        for wdg in (self.sp_hp, self.sp_lo, self.sp_hi, self.sp_art, self.sp_pct, self.sp_win, self.sp_lam):
             wdg.valueChanged.connect(self._settings_changed)
-        for wdg in (self.cb_notch, self.cb_spatial, self.cb_feat, self.cb_target):
+        for wdg in (self.cb_notch, self.cb_spatial, self.cb_feat, self.cb_target, self.cb_art):
             wdg.currentIndexChanged.connect(self._settings_changed)
         self.le_bands.editingFinished.connect(self._settings_changed)
         self._refresh_ports()
@@ -788,9 +801,22 @@ class MainWindow(QMainWindow):
             notch=self.ck_notch.isChecked(), notch_freq=60.0 if self.cb_notch.currentIndex() == 0 else 50.0,
             spatial=self.cb_spatial.currentData(),
             bandpass=self.ck_bp.isChecked(), bp_lo=self.sp_lo.value(), bp_hi=self.sp_hi.value(),
-            artifact=self.ck_art.isChecked(), art_thr=self.sp_art.value(),
+            art_mode=self.cb_art.currentData(), art_thr=self.sp_art.value(), art_pct=self.sp_pct.value(),
             feature=self.cb_feat.currentData(), bands=parse_bands(self.le_bands.text()),
             win=self.sp_win.value(), shrinkage=self.sp_lam.value(), target=self.cb_target.currentData())
+
+    def _art_mode_changed(self, *_):
+        mode = self.cb_art.currentData()
+        self.sp_pct.setVisible(mode == "auto")
+        self.sp_art.setVisible(mode == "fixed")
+
+    def _art_thr_display(self, cfg: PipelineConfig) -> float | None:
+        """Threshold for shading noisy samples in the signal view (auto: the trained model's)."""
+        if cfg.art_mode == "fixed":
+            return cfg.art_thr
+        if cfg.art_mode == "auto" and self.model is not None and np.isfinite(self.model.art_thr):
+            return self.model.art_thr
+        return None
 
     def connected(self) -> bool:
         return self.source is not None and self.source.is_alive()
@@ -955,8 +981,9 @@ class MainWindow(QMainWindow):
             self.sig_plots[k].setYRange(-lim, lim, padding=0)
             self.sig_plots[k].setXRange(-5, 0, padding=0)
             self.sig_plots[k].setTitle(f"{CH_NAMES[cfg.chans[k]]}   rms {rms:.1f} μV", size="9pt")
-            if cfg.artifact:
-                bad = np.abs(cl[:, k]) > cfg.art_thr
+            thr = self._art_thr_display(cfg)
+            if thr is not None:
+                bad = np.abs(cl[:, k]) > thr
                 self.sig_art[k].setOpts(x=t[bad], height=np.full(bad.sum(), 2 * lim), y0=-lim, width=1 / FS)
             else:
                 self.sig_art[k].setOpts(x=[], height=[])
@@ -1033,6 +1060,7 @@ class MainWindow(QMainWindow):
         W = o["W"]
         P = Processed(o["clean"].last(W), o["proc"].last(W), [r.last(W) for r in o["fb"]], o["art"].last(W))
         w = window_features(m.cfg, P, 0, W)
+        w.art = m.is_artifact(w)               # threshold fixed at training time
         if m.cfg.feature == "relpower":
             in_cue = self.test_trial is not None
             base = o.get("base")
@@ -1200,11 +1228,14 @@ class MainWindow(QMainWindow):
         lda = m.clf[-1]
         coef = lda.coef_[0]
         col = "#3ecf8e" if cv.significant else "#f5b942"
+        art_txt = f", 기준 {cv.art_thr:.0f} μV" if np.isfinite(cv.art_thr) else ""
         rows = "".join(f"<tr><td>{n}</td><td style='color:{C_LEFT}'>{a:.2f}</td><td style='color:{C_RIGHT}'>{b:.2f}</td><td>{w:.2f}</td></tr>"
                        for n, a, b, w in zip(names, mL, mR, coef))
         self.res_text.setHtml(f"""
           <p style='color:#8b93a7'>{cfg.describe()}</p>
-          <p>사용 trial: {c0} {cv.n_left} / {c1} {cv.n_right} <span style='color:#8b93a7'>(전체 {cv.n_total}, 아티팩트 창 {cv.art_frac * 100:.0f}% 제외)</span></p>
+          <p>사용 trial: {c0} {cv.n_left} / {c1} {cv.n_right} <span style='color:#8b93a7'>(전체 {cv.n_total})</span></p>
+          <p>학습에 쓴 창 <b style='font-size:18px;color:{"#3ecf8e" if cv.art_frac < 0.25 else "#f5b942"}'>{(1 - cv.art_frac) * 100:.0f}%</b>
+             <span style='color:#8b93a7'>(아티팩트로 제외 {cv.art_frac * 100:.0f}%{art_txt})</span></p>
           <p>CV 정확도 <b style='font-size:24px;color:{col}'>{cv.acc * 100:.1f}%</b> &nbsp; 창 단위 {cv.win_acc * 100:.1f}%
              <span style='color:#8b93a7'>(실시간 판정에 가까운 값)</span></p>
           <p>우연 수준: {cv.chance * 100:.1f}% 이상이어야 유의 (p&lt;.05, n={cv.n_used})</p>
@@ -1255,7 +1286,10 @@ class MainWindow(QMainWindow):
             it.setToolTip(f"우연 수준 {r.chance * 100:.0f}% 이상이면 초록 (p<.05)")
             t.setItem(i, 1, it)
             t.setItem(i, 2, QTableWidgetItem(f"{r.win_acc * 100:.1f}%"))
-            t.setItem(i, 3, QTableWidgetItem(str(r.n_used)))
+            it = QTableWidgetItem(f"{r.n_used} · {(1 - r.art_frac) * 100:.0f}%")
+            it.setToolTip(f"사용 trial {r.n_used}개, 학습에 쓴 창 {(1 - r.art_frac) * 100:.0f}%"
+                          + (f" (기준 {r.art_thr:.0f} μV)" if np.isfinite(r.art_thr) else ""))
+            t.setItem(i, 3, it)
             it = QTableWidgetItem(cfg.describe())
             it.setToolTip(cfg.describe())
             t.setItem(i, 4, it)
@@ -1276,7 +1310,7 @@ class MainWindow(QMainWindow):
 
     def _apply_cfg(self, cfg: PipelineConfig):
         widgets = [*self.ch_boxes, self.ck_hp, self.sp_hp, self.ck_notch, self.cb_notch, self.cb_spatial, self.ck_bp,
-                   self.sp_lo, self.sp_hi, self.ck_art, self.sp_art, self.cb_feat, self.le_bands, self.sp_win, self.sp_lam,
+                   self.sp_lo, self.sp_hi, self.cb_art, self.sp_art, self.sp_pct, self.cb_feat, self.le_bands, self.sp_win, self.sp_lam,
                    self.cb_target]
         for wdg in widgets:
             wdg.blockSignals(True)
@@ -1286,7 +1320,9 @@ class MainWindow(QMainWindow):
         self.ck_notch.setChecked(cfg.notch); self.cb_notch.setCurrentIndex(0 if cfg.notch_freq == 60 else 1)
         self.cb_spatial.setCurrentIndex(self.cb_spatial.findData(cfg.spatial))
         self.ck_bp.setChecked(cfg.bandpass); self.sp_lo.setValue(cfg.bp_lo); self.sp_hi.setValue(cfg.bp_hi)
-        self.ck_art.setChecked(cfg.artifact); self.sp_art.setValue(cfg.art_thr)
+        self.cb_art.setCurrentIndex(self.cb_art.findData(cfg.art_mode))
+        self.sp_art.setValue(cfg.art_thr); self.sp_pct.setValue(cfg.art_pct)
+        self._art_mode_changed()
         self.cb_feat.setCurrentIndex(self.cb_feat.findData(cfg.feature))
         self.le_bands.setText(", ".join(f"{a:g}-{b:g}" for a, b in cfg.bands))
         self.sp_win.setValue(cfg.win); self.sp_lam.setValue(cfg.shrinkage)
