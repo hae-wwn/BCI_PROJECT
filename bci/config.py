@@ -6,6 +6,8 @@ from dataclasses import asdict, dataclass, replace
 from .constants import CH_NAMES
 
 SPATIAL_FILTERS = {"none": "없음", "car": "CAR", "lap": "Laplacian(근사)", "cz": "Cz 재참조"}
+TARGETS = {"lr": "왼손 / 오른손", "move": "움직임 / 가만히"}
+TARGET_CLASSES = {"lr": ("왼손", "오른손"), "move": ("가만히", "움직임")}
 FEATURES = {"bandpower": "대역별 log-power", "relpower": "대역별 log-power (기준선 대비)",
             "logvar": "log-variance", "csp": "CSP + log-variance"}
 
@@ -27,6 +29,7 @@ class PipelineConfig:
     bands: tuple[tuple[float, float], ...] = ((8.0, 13.0), (13.0, 30.0))
     win: float = 1.0                         # s, analysis window
     shrinkage: float = 0.1                   # LDA shrinkage
+    target: str = "lr"                       # lr: left vs right | move: movement vs rest
 
     def validate(self) -> None:
         if not self.chans:
@@ -39,6 +42,19 @@ class PipelineConfig:
             raise ValueError(f"unknown spatial filter {self.spatial}")
         if self.feature not in FEATURES:
             raise ValueError(f"unknown feature {self.feature}")
+        if self.target not in TARGETS:
+            raise ValueError(f"unknown target {self.target}")
+
+    def effective(self) -> "PipelineConfig":
+        """Config actually used for training: baseline-relative features need a cue, so for
+        movement-vs-rest decoding 'relpower' falls back to absolute band power."""
+        if self.target == "move" and self.feature == "relpower":
+            return replace(self, feature="bandpower")
+        return self
+
+    @property
+    def classes(self) -> tuple[str, str]:
+        return TARGET_CLASSES[self.target]
 
     def with_(self, **kw) -> "PipelineConfig":
         return replace(self, **kw)
@@ -54,7 +70,7 @@ class PipelineConfig:
         return cls(**{k: v for k, v in d.items() if k in cls.__dataclass_fields__})
 
     def describe(self) -> str:
-        s = ["/".join(CH_NAMES[c] for c in self.chans)]
+        s = (["[움직임/가만히]"] if self.target == "move" else []) + ["/".join(CH_NAMES[c] for c in self.chans)]
         if self.hp:
             s.append(f"HP {self.hp_freq:g}Hz")
         if self.notch:
