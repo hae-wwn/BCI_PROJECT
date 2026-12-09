@@ -30,6 +30,9 @@ class TrialWindows:
 
 def build_dataset(rec, cfg: PipelineConfig) -> list[TrialWindows]:
     cfg.validate()
+    cfg = cfg.effective()
+    if cfg.target == "move":
+        return _build_move_dataset(rec, cfg)
     P = offline_cache.get(rec, cfg)
     fs = rec.fs
     W, step, s0 = round(cfg.win * fs), round(STEP_S * fs), round(START_S * fs)
@@ -47,6 +50,39 @@ def build_dataset(rec, cfg: PipelineConfig) -> list[TrialWindows]:
                 w.art = w.art or base.art
         if wins:
             out.append(TrialWindows(t.cls, wins))
+    return out
+
+
+PRE_S = (-3.0, -0.1)   # pre-cue rest region used as 'rest' class (s), never closer than 1 s to the previous cue end
+
+
+def _build_move_dataset(rec, cfg: PipelineConfig) -> list[TrialWindows]:
+    """Movement (label 1) = cue periods of both hands; rest (label 0) = pre-cue fixation + baseline chunks."""
+    P = offline_cache.get(rec, cfg)
+    fs = rec.fs
+    W, step, s0 = round(cfg.win * fs), round(STEP_S * fs), round(START_S * fs)
+    win = lambda a, b: [window_features(cfg, P, e - W, e) for e in range(a + W, b + 1, step)]  # noqa: E731
+    out = []
+    trials = sorted(rec.trials, key=lambda t: t.onset)
+    ends = [(t.onset, t.onset + round(t.dur * fs)) for t in trials]
+    task = rec.task_trials
+    cue_len = round(float(np.median([t.dur for t in task])) * fs) if task else round(4 * fs)
+    for t in task:
+        w = win(t.onset + s0, min(t.onset + round(t.dur * fs), rec.n))
+        if w:
+            out.append(TrialWindows(1, w))
+        prev_end = max([e for o, e in ends if o < t.onset], default=0)
+        a = max(prev_end + round(1.0 * fs), t.onset + round(PRE_S[0] * fs))
+        w = win(max(a, 0), t.onset + round(PRE_S[1] * fs))
+        if w:
+            out.append(TrialWindows(0, w))
+    for t in rec.trials:
+        if t.cls is None:                                   # baseline (label 0) -> chunks of cue length
+            seg0, seg1 = t.onset + s0, min(t.onset + round(t.dur * fs), rec.n)
+            for c0 in range(seg0, seg1 - cue_len + 1, cue_len):
+                w = win(c0, c0 + cue_len)
+                if w:
+                    out.append(TrialWindows(0, w))
     return out
 
 
@@ -69,6 +105,7 @@ class Model:
 
 
 def fit_model(cfg: PipelineConfig, trials: list[TrialWindows]) -> Model:
+    cfg = cfg.effective()
     wins, y = [], []
     for t in trials:
         for w in t.clean:
@@ -80,7 +117,8 @@ def fit_model(cfg: PipelineConfig, trials: list[TrialWindows]) -> Model:
     csp = CSP(csp_pairs(cfg)).fit([w.cov for w in wins], y) if cfg.feature == "csp" else None
     m = Model(cfg, csp, None)
     X = np.array([m.features(w) for w in wins])
-    m.clf = make_pipeline(StandardScaler(), LinearDiscriminantAnalysis(solver="lsqr", shrinkage=cfg.shrinkage))
+    m.clf = make_pipeline(StandardScaler(), LinearDiscriminantAnalysis(solver="lsqr", shrinkage=cfg.shrinkage,
+                                                                      priors=[0.5, 0.5]))   # trials differ in window count
     m.clf.fit(X, y)
     return m
 
@@ -130,7 +168,8 @@ def cross_validate(rec, cfg: PipelineConfig, k: int = 5, seed: int = 7) -> CVRes
         rng.shuffle(idx)
         for j, i in enumerate(idx):
             fold[i] = j % k
-    ok = ok_w = n_w = 0
+    ok = 0
+    ok_w, n_w = [0, 0], [0, 0]
     cm = np.zeros((2, 2), dtype=int)
     for f in range(k):
         model = fit_model(cfg, [t for i, t in enumerate(usable) if fold[i] != f])
@@ -142,9 +181,10 @@ def cross_validate(rec, cfg: PipelineConfig, k: int = 5, seed: int = 7) -> CVRes
             pred = int(d.mean() > 0)
             ok += pred == t.label
             cm[t.label, pred] += 1
-            ok_w += int(((d > 0).astype(int) == t.label).sum())
-            n_w += len(d)
-    return CVResult(ok / len(usable), ok_w / n_w, cm, len(usable), len(rec.task_trials),
+            ok_w[t.label] += int(((d > 0).astype(int) == t.label).sum())
+            n_w[t.label] += len(d)
+    win_acc = float(np.mean([ok_w[c] / n_w[c] for c in (0, 1) if n_w[c]]))   # class-balanced
+    return CVResult(ok / len(usable), win_acc, cm, len(usable), len(T),
                     n_art / n_win if n_win else 0.0, n_l, n_r, chance_level(len(usable)), usable)
 
 
@@ -180,7 +220,8 @@ COMPARE_PRESETS = [
 
 def compare_pipelines(rec, base: PipelineConfig) -> list[tuple[str, PipelineConfig, CVResult | str]]:
     rows = []
-    presets = [(n, base.with_(**{**kw, "art_thr": base.art_thr, "notch_freq": base.notch_freq})) for n, kw in COMPARE_PRESETS]
+    presets = [(n, base.with_(**{**kw, "art_thr": base.art_thr, "notch_freq": base.notch_freq})) for n, kw in COMPARE_PRESETS
+               if not (base.target == "move" and kw.get("feature") == "relpower")]     # needs a cue -> L/R only
     presets.append(("★ 현재 설정", base))
     for name, cfg in presets:
         try:
