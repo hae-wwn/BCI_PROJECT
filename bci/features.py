@@ -14,38 +14,58 @@ from .pipeline import Processed
 
 @dataclass
 class Window:
-    art: bool                         # contains an artifact (|clean| > threshold)
+    peak: float                       # max |detrended 1–40 Hz signal| in the window (uV)
     v: np.ndarray | None = None       # feature vector (logvar / bandpower)
     cov: np.ndarray | None = None     # spatial covariance of proc (CSP)
+    art: bool = False                 # excluded as artifact (set by mark_artifacts)
 
 
 def _logvar(seg: np.ndarray) -> np.ndarray:
     return np.log(seg.var(axis=0) + 1e-9)
 
 
-def is_artifact(seg: np.ndarray, thr: float) -> bool:
-    """|x| > thr after removing each channel's linear trend in the window.
+def peak_amp(seg: np.ndarray) -> float:
+    """max |x| after removing each channel's linear trend in the window.
 
-    Detrending keeps slow drift / filter settling from flagging every window,
+    Detrending keeps slow drift / filter settling from inflating every window,
     while blinks and electrode pops (fast, large) are still caught.
     """
     if len(seg) < 2:
-        return False
-    return bool(np.abs(detrend(seg, axis=0, type="linear")).max() > thr)
+        return 0.0
+    return float(np.abs(detrend(seg, axis=0, type="linear")).max())
+
+
+def is_artifact(seg: np.ndarray, thr: float) -> bool:
+    return peak_amp(seg) > thr
+
+
+def art_threshold(peaks, cfg: PipelineConfig) -> float:
+    """Exclusion threshold (uV) for the given window peaks.
+
+    fixed: cfg.art_thr | auto: (100 - art_pct)-th percentile of this data | none: inf
+    """
+    if cfg.art_mode == "none":
+        return float("inf")
+    if cfg.art_mode == "fixed":
+        return float(cfg.art_thr)
+    peaks = np.asarray(list(peaks), dtype=float)
+    if peaks.size == 0 or cfg.art_pct <= 0:
+        return float("inf")
+    return float(np.percentile(peaks, 100.0 - min(cfg.art_pct, 99.0)))
 
 
 def window_features(cfg: PipelineConfig, P: Processed, s: int, e: int) -> Window:
     src = P.art if P.art is not None else P.clean
-    art = bool(cfg.artifact and is_artifact(src[s:e], cfg.art_thr))
+    pk = peak_amp(src[s:e])
     if cfg.feature == "csp":
         seg = P.proc[s:e] - P.proc[s:e].mean(axis=0)
-        return Window(art, cov=seg.T @ seg / len(seg))
+        return Window(pk, cov=seg.T @ seg / len(seg))
     if cfg.feature == "logvar":
-        return Window(art, v=_logvar(P.proc[s:e]))
+        return Window(pk, v=_logvar(P.proc[s:e]))
     # bandpower / relpower (relpower: baseline is subtracted by the caller)
     # bandpower: channel-major order  [ch0-b0, ch0-b1, ch1-b0, ...]
     v = np.stack([_logvar(f[s:e]) for f in P.fb], axis=1).reshape(-1)
-    return Window(art, v=v)
+    return Window(pk, v=v)
 
 
 def csp_pairs(cfg: PipelineConfig) -> int:
