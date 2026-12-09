@@ -31,7 +31,7 @@ def build_cfg(a) -> PipelineConfig:
         chans=tuple(CH_NAMES.index(c) for c in a.chans),
         hp=not a.no_hp, notch=not a.no_notch, notch_freq=a.notch,
         spatial=a.spatial, bandpass=not a.no_bp, bp_lo=a.bp[0], bp_hi=a.bp[1],
-        artifact=not a.no_art, art_thr=a.art_thr,
+        art_mode="none" if a.no_art else a.art_mode, art_thr=a.art_thr, art_pct=a.art_pct,
         feature=a.feature, bands=parse_bands(a.bands), win=a.win, shrinkage=a.shrinkage)
 
 
@@ -46,7 +46,9 @@ def main(argv=None):
     p.add_argument("--no-bp", action="store_true")
     p.add_argument("--bp", type=float, nargs=2, default=[8.0, 30.0])
     p.add_argument("--no-art", action="store_true")
-    p.add_argument("--art-thr", type=float, default=150.0)
+    p.add_argument("--art-mode", choices=["auto", "fixed", "none"], default="auto")
+    p.add_argument("--art-thr", type=float, default=150.0, help="uV (fixed mode)")
+    p.add_argument("--art-pct", type=float, default=10.0, help="%% of windows dropped (auto mode)")
     p.add_argument("--feature", default="bandpower", choices=["bandpower", "logvar", "csp"])
     p.add_argument("--bands", default="8-13, 13-30")
     p.add_argument("--win", type=float, default=1.0)
@@ -79,7 +81,7 @@ def main(argv=None):
     cv = m.cv
     print(f"\nCV accuracy (trial)  : {cv.acc * 100:.1f}%   (chance level p<.05: {cv.chance * 100:.1f}%, n={cv.n_used})")
     print(f"CV accuracy (window) : {cv.win_acc * 100:.1f}%")
-    print(f"artifact windows     : {cv.art_frac * 100:.0f}%")
+    print(f"artifact windows     : {cv.art_frac * 100:.0f}% excluded (threshold {cv.art_thr:.0f} uV)")
     print(f"confusion  true L -> L {cv.cm[0, 0]}  R {cv.cm[0, 1]} | true R -> L {cv.cm[1, 0]}  R {cv.cm[1, 1]}")
     print("LDA weights (z-scored features):")
     for n, w in zip(feature_names(cfg), m.clf[-1].coef_[0]):

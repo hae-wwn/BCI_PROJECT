@@ -85,7 +85,7 @@ def test_csp_all_eight_channels(rec, spatial):
 
 
 def test_unpreprocessed_is_worse(rec):
-    raw = cross_validate(rec, PipelineConfig(hp=False, notch=False, spatial="none", bandpass=False, artifact=False, feature="logvar"))
+    raw = cross_validate(rec, PipelineConfig(hp=False, notch=False, spatial="none", bandpass=False, art_mode="none", feature="logvar"))
     good = cross_validate(rec, PipelineConfig())
     assert good.acc > raw.acc + 0.1
 
@@ -180,3 +180,20 @@ def test_extend_merges_sessions():
     assert t0.onset == n_a + 5 * 250 + b.trials[0].onset
     assert abs(a.data[n_a + 5 * 250] - a.data[n_a - 1]).max() < 1e-9   # no DC step at the junction
     assert a.class_counts() == (10, 10)
+
+
+@pytest.mark.parametrize("mode,lo,hi", [("auto", 0.07, 0.13), ("none", 0.0, 0.0)])
+def test_artifact_modes(rec, mode, lo, hi):
+    cv = cross_validate(rec, PipelineConfig(win=2.0, art_mode=mode, art_pct=10.0))
+    assert lo <= cv.art_frac <= hi
+    assert np.isfinite(cv.art_thr) == (mode == "auto")
+    m = train(rec, PipelineConfig(win=2.0, art_mode=mode))
+    assert m.art_thr == m.cv.art_thr
+
+
+def test_artifact_settings_backward_compatible():
+    assert PipelineConfig.from_dict({"artifact": True, "art_thr": 120}).art_mode == "fixed"
+    assert PipelineConfig.from_dict({"artifact": False}).art_mode == "none"
+    assert PipelineConfig().art_mode == "auto"
+    with pytest.raises(ValueError):
+        PipelineConfig(art_mode="bogus").validate()
