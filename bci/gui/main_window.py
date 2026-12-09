@@ -142,8 +142,7 @@ class MainWindow(QMainWindow):
     def __init__(self):
         super().__init__()
         self.active_code = os.environ.get("BCI_ACTIVE_CODE", "source")
-        self.setWindowTitle(f"Unicorn EEG · 왼팔/오른팔 움직임 의도 디코딩  v{__version__}"
-                            + ("  (업데이트 적용됨)" if self.active_code.startswith("update") else ""))
+        self.setWindowTitle("MI_DECODER")
         scr = QApplication.primaryScreen().availableGeometry() if QApplication.primaryScreen() else None
         w, h = (scr.width(), scr.height()) if scr else (1500, 950)
         self.resize(min(1500, int(w * 0.95)), min(950, int(h * 0.92)))
@@ -519,6 +518,11 @@ class MainWindow(QMainWindow):
         self.sp_art = _dspin(150, 10, 1000, 10, 0)
         self.sp_art.setSuffix(" μV")
         f.addRow(self.ck_art, self.sp_art)
+        self.ck_hold = QCheckBox("실시간: 잡음 구간 판정 보류")
+        self.ck_hold.setChecked(False)
+        self.ck_hold.setToolTip("켜면 아티팩트가 감지된 창은 실시간 판정을 건너뜁니다 (앱 정지·'판정 불가').\n"
+                                "끄면 항상 판정하고 막대만 흐리게 표시합니다. 학습 시 아티팩트 제외와는 별개입니다.")
+        f.addRow(self.ck_hold)
         sv.addWidget(g)
 
         # 4-5. features / classifier
@@ -1038,17 +1042,19 @@ class MainWindow(QMainWindow):
                 a = 0.05 if self.mode == "test" else 0.01
                 o["base"] = base = (1 - a) * base + a * w.v
             w.v = w.v - base
-        if w.art:
-            self.lb_prob.setText("⚠ 아티팩트 감지 — 판정 보류")
+        if w.art and self.ck_hold.isChecked():         # optional: withhold decisions in noisy windows
+            self.lb_prob.setText("⚠ 잡음 구간 — 판정 보류")
             self.prob.set(self.prob_ema, dim=True)
             self._emit_decision(None)
             return
+        # otherwise decide anyway and just flag the noisy window
         d = m.decision(w)
         p = 1 / (1 + np.exp(-d))
         self.prob_ema = 0.7 * self.prob_ema + 0.3 * p
-        self.prob.set(self.prob_ema)
+        self.prob.set(self.prob_ema, dim=w.art)
         c0, c1 = m.cfg.classes
-        self.lb_prob.setText(f"P({c1}) = {self.prob_ema:.2f}  →  {c0 if self.prob_ema < 0.5 else c1}")
+        self.lb_prob.setText(f"P({c1}) = {self.prob_ema:.2f}  →  {c0 if self.prob_ema < 0.5 else c1}"
+                             + ("   · 잡음 구간" if w.art else ""))
         self._emit_decision(self.prob_ema)
         T = self.test_trial
         if T and self.rec.n - T["onset"] >= round((0.5 + m.cfg.win) * FS):
@@ -1151,8 +1157,8 @@ class MainWindow(QMainWindow):
                     c0, c1 = self.model.cfg.classes
                     self.log(f"test {i + 1}: 정답 {c1 if lab else c0} / 예측 {c1 if pred else c0} "
                              f"(누적 {np.mean(self.test_res) * 100:.0f}%)")
-                else:
-                    sub = "판정 불가 (아티팩트) — 휴식"
+                else:                                     # all windows withheld (hold on) or decoder not ready
+                    sub = "판정 불가 (잡음) — 휴식" if self.ck_hold.isChecked() else "휴식"
             self._set_cue("rest")
             self._stim("", sub)
             self._update_ui()
