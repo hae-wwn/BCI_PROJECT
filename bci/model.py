@@ -10,7 +10,7 @@ from sklearn.pipeline import make_pipeline
 from sklearn.preprocessing import StandardScaler
 
 from .config import PipelineConfig
-from .features import CSP, Window, art_threshold, csp_pairs, window_features
+from .features import CSP, Window, art_threshold, channel_peaks, csp_pairs, window_features
 from .pipeline import offline_cache
 
 STEP_S = 0.25        # sliding-window step inside a trial (s)
@@ -33,53 +33,62 @@ class Dataset(list):
     art_thr: float = float("inf")
 
 
-def mark_artifacts(T: list[TrialWindows], cfg: PipelineConfig) -> Dataset:
-    thr = art_threshold((w.peak for t in T for w in t.wins), cfg)
-    for t in T:
-        for w in t.wins:
-            w.art = w.peak > thr
-    out = Dataset(T)
-    out.art_thr = thr
-    return out
+# A dataset is first laid out as spans, so an automatic threshold can be resolved from the
+# whole recording before features (which clip at that threshold) are computed.
+Span = tuple[int, int]
 
 
 def build_dataset(rec, cfg: PipelineConfig) -> Dataset:
     cfg.validate()
     cfg = cfg.effective()
-    T = _build_move_dataset(rec, cfg) if cfg.target == "move" else _build_lr_dataset(rec, cfg)
-    return mark_artifacts(T, cfg)
-
-
-def _build_lr_dataset(rec, cfg: PipelineConfig) -> list[TrialWindows]:
+    layout = _move_layout(rec, cfg) if cfg.target == "move" else _lr_layout(rec, cfg)
     P = offline_cache.get(rec, cfg)
+    src = P.art if P.art is not None else P.clean
+    thr = float("inf")
+    if cfg.art_mode == "fixed":
+        thr = art_threshold([], cfg)
+    elif cfg.art_mode == "auto":
+        thr = art_threshold([channel_peaks(src[s:e]) for _, spans, _ in layout for s, e in spans], cfg)
+    out = Dataset()
+    out.art_thr = thr
+    for label, spans, base_span in layout:
+        wins = [window_features(cfg, P, s, e, thr) for s, e in spans]
+        if base_span is not None:                 # relpower: log power relative to the pre-cue baseline
+            base = window_features(cfg, P, *base_span, thr)
+            for w in wins:
+                w.v = w.v - base.v
+                w.art = w.art or base.art
+        if wins:
+            out.append(TrialWindows(label, wins))
+    return out
+
+
+def _lr_layout(rec, cfg: PipelineConfig) -> list[tuple[int, list[Span], Span | None]]:
     fs = rec.fs
     W, step, s0 = round(cfg.win * fs), round(STEP_S * fs), round(START_S * fs)
     out = []
     for t in rec.task_trials:                      # left/right only; rest (baseline) is not a decoder class
         end = min(t.onset + round(t.dur * fs), rec.n)
-        wins = [window_features(cfg, P, e - W, e) for e in range(t.onset + s0 + W, end + 1, step)]
-        if cfg.feature == "relpower":            # log power relative to this trial's pre-cue baseline
+        spans = [(e - W, e) for e in range(t.onset + s0 + W, end + 1, step)]
+        base = None
+        if cfg.feature == "relpower":
             b0, b1 = t.onset + round(BASE_S[0] * fs), t.onset + round(BASE_S[1] * fs)
             if b0 < 0:
                 continue
-            base = window_features(cfg, P, b0, b1)
-            for w in wins:
-                w.v = w.v - base.v
-                w.peak = max(w.peak, base.peak)
-        if wins:
-            out.append(TrialWindows(t.cls, wins))
+            base = (b0, b1)
+        if spans:
+            out.append((t.cls, spans, base))
     return out
 
 
 PRE_S = (-3.0, -0.1)   # pre-cue rest region used as 'rest' class (s), never closer than 1 s to the previous cue end
 
 
-def _build_move_dataset(rec, cfg: PipelineConfig) -> list[TrialWindows]:
+def _move_layout(rec, cfg: PipelineConfig) -> list[tuple[int, list[Span], None]]:
     """Movement (label 1) = cue periods of both hands; rest (label 0) = pre-cue fixation + baseline chunks."""
-    P = offline_cache.get(rec, cfg)
     fs = rec.fs
     W, step, s0 = round(cfg.win * fs), round(STEP_S * fs), round(START_S * fs)
-    win = lambda a, b: [window_features(cfg, P, e - W, e) for e in range(a + W, b + 1, step)]  # noqa: E731
+    win = lambda a, b: [(e - W, e) for e in range(a + W, b + 1, step)]  # noqa: E731
     out = []
     trials = sorted(rec.trials, key=lambda t: t.onset)
     ends = [(t.onset, t.onset + round(t.dur * fs)) for t in trials]
@@ -88,19 +97,19 @@ def _build_move_dataset(rec, cfg: PipelineConfig) -> list[TrialWindows]:
     for t in task:
         w = win(t.onset + s0, min(t.onset + round(t.dur * fs), rec.n))
         if w:
-            out.append(TrialWindows(1, w))
+            out.append((1, w, None))
         prev_end = max([e for o, e in ends if o < t.onset], default=0)
         a = max(prev_end + round(1.0 * fs), t.onset + round(PRE_S[0] * fs))
         w = win(max(a, 0), t.onset + round(PRE_S[1] * fs))
         if w:
-            out.append(TrialWindows(0, w))
+            out.append((0, w, None))
     for t in rec.trials:
         if t.cls is None:                                   # baseline (label 0) -> chunks of cue length
             seg0, seg1 = t.onset + s0, min(t.onset + round(t.dur * fs), rec.n)
             for c0 in range(seg0, seg1 - cue_len + 1, cue_len):
                 w = win(c0, c0 + cue_len)
                 if w:
-                    out.append(TrialWindows(0, w))
+                    out.append((0, w, None))
     return out
 
 
@@ -110,10 +119,11 @@ class Model:
     csp: CSP | None
     clf: object                       # sklearn pipeline (scaler + LDA)
     cv: "CVResult | None" = None
-    art_thr: float = float("inf")     # artifact threshold (uV) resolved on the training data
+    art_thr: float = float("inf")     # clip / artifact threshold (uV) resolved on the training data
 
-    def is_artifact(self, w: Window) -> bool:
-        return w.peak > self.art_thr
+    def window(self, P, s: int, e: int) -> Window:
+        """Features of a live window, clipped/flagged with the training-time threshold."""
+        return window_features(self.cfg, P, s, e, self.art_thr)
 
     def features(self, w: Window) -> np.ndarray:
         return self.csp.transform(w.cov) if self.csp is not None else w.v
@@ -152,11 +162,12 @@ class CVResult:
     cm: np.ndarray             # rows = true (L, R), cols = predicted
     n_used: int
     n_total: int
-    art_frac: float            # fraction of windows excluded
+    art_frac: float            # fraction of windows excluded (majority of channels over threshold)
     n_left: int
     n_right: int
     chance: float = 0.5
     art_thr: float = float("inf")   # threshold actually applied (uV)
+    clip_frac: float = 0.0          # fraction of windows used with some channels clipped
     trials: list = field(default_factory=list, repr=False)
 
     @property
@@ -179,6 +190,7 @@ def cross_validate(rec, cfg: PipelineConfig, k: int = 5, seed: int = 7) -> CVRes
     usable = [t for t in T if t.clean]
     n_win = sum(len(t.wins) for t in T)
     n_art = sum(len(t.wins) - len(t.clean) for t in T)
+    n_clip = sum(w.n_bad > 0 for t in T for w in t.clean)
     n_l = sum(t.label == 0 for t in usable)
     n_r = len(usable) - n_l
     if n_l < 3 or n_r < 3:
@@ -208,7 +220,8 @@ def cross_validate(rec, cfg: PipelineConfig, k: int = 5, seed: int = 7) -> CVRes
             n_w[t.label] += len(d)
     win_acc = float(np.mean([ok_w[c] / n_w[c] for c in (0, 1) if n_w[c]]))   # class-balanced
     return CVResult(ok / len(usable), win_acc, cm, len(usable), len(T),
-                    n_art / n_win if n_win else 0.0, n_l, n_r, chance_level(len(usable)), T.art_thr, usable)
+                    n_art / n_win if n_win else 0.0, n_l, n_r, chance_level(len(usable)), T.art_thr,
+                    n_clip / n_win if n_win else 0.0, usable)
 
 
 def train(rec, cfg: PipelineConfig) -> Model:

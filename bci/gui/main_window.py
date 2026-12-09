@@ -26,7 +26,7 @@ from ..analysis import erd_analysis, psd
 from ..config import ART_MODES, FEATURES, SPATIAL_FILTERS, TARGETS, PipelineConfig, parse_bands
 from ..constants import CH_NAMES, FS, LEFT, REST, RIGHT
 from .apps import APPS
-from ..features import feature_names, window_features
+from ..features import feature_names
 from ..model import compare_pipelines, train
 from ..pipeline import Pipeline, Processed, offline_cache
 from ..quality import BAD, LEVEL_NAME, WARN, QualityMonitor
@@ -515,13 +515,14 @@ class MainWindow(QMainWindow):
         self.cb_art = QComboBox()
         for k, v in ART_MODES.items():
             self.cb_art.addItem(v, k)
-        self.cb_art.setToolTip("학습에서 뺄 잡음 창(깜빡임·움직임·전극 튐)을 고르는 기준\n"
-                               "자동: 이 데이터에서 진폭이 가장 큰 상위 N% 창만 제외 → 항상 약 (100−N)%로 학습\n"
-                               "고정: 추세를 뺀 진폭이 μV 기준을 넘는 창 제외\n"
-                               "제외 안 함: 모든 창으로 학습")
+        self.cb_art.setToolTip("잡음(깜빡임·움직임·전극 튐) 기준. 기준을 넘는 채널은 그 부분만 잘라내고(clip) 학습에 쓰며,\n"
+                               "선택한 채널의 과반이 넘는 창만 학습에서 제외합니다.\n"
+                               "자동: 이 데이터의 채널별 진폭 상위 N%를 기준으로\n"
+                               "고정: 추세를 뺀 진폭 μV 기준\n"
+                               "제외 안 함: 자르지도 빼지도 않음")
         self.sp_pct = _dspin(10, 1, 50, 1, 0)
         self.sp_pct.setSuffix(" %")
-        self.sp_pct.setToolTip("진폭 상위 몇 % 창을 제외할지")
+        self.sp_pct.setToolTip("채널별 진폭 상위 몇 %를 잡음 기준으로 삼을지")
         self.sp_art = _dspin(150, 10, 1000, 10, 0)
         self.sp_art.setSuffix(" μV")
         hb = QHBoxLayout()
@@ -1059,8 +1060,7 @@ class MainWindow(QMainWindow):
             return
         W = o["W"]
         P = Processed(o["clean"].last(W), o["proc"].last(W), [r.last(W) for r in o["fb"]], o["art"].last(W))
-        w = window_features(m.cfg, P, 0, W)
-        w.art = m.is_artifact(w)               # threshold fixed at training time
+        w = m.window(P, 0, W)                  # clipped / flagged with the training-time threshold
         if m.cfg.feature == "relpower":
             in_cue = self.test_trial is not None
             base = o.get("base")
@@ -1235,7 +1235,7 @@ class MainWindow(QMainWindow):
           <p style='color:#8b93a7'>{cfg.describe()}</p>
           <p>사용 trial: {c0} {cv.n_left} / {c1} {cv.n_right} <span style='color:#8b93a7'>(전체 {cv.n_total})</span></p>
           <p>학습에 쓴 창 <b style='font-size:18px;color:{"#3ecf8e" if cv.art_frac < 0.25 else "#f5b942"}'>{(1 - cv.art_frac) * 100:.0f}%</b>
-             <span style='color:#8b93a7'>(아티팩트로 제외 {cv.art_frac * 100:.0f}%{art_txt})</span></p>
+             <span style='color:#8b93a7'>(채널 과반 잡음으로 제외 {cv.art_frac * 100:.0f}% · 일부 채널 잘라내고 사용 {cv.clip_frac * 100:.0f}%{art_txt})</span></p>
           <p>CV 정확도 <b style='font-size:24px;color:{col}'>{cv.acc * 100:.1f}%</b> &nbsp; 창 단위 {cv.win_acc * 100:.1f}%
              <span style='color:#8b93a7'>(실시간 판정에 가까운 값)</span></p>
           <p>우연 수준: {cv.chance * 100:.1f}% 이상이어야 유의 (p&lt;.05, n={cv.n_used})</p>
@@ -1287,7 +1287,7 @@ class MainWindow(QMainWindow):
             t.setItem(i, 1, it)
             t.setItem(i, 2, QTableWidgetItem(f"{r.win_acc * 100:.1f}%"))
             it = QTableWidgetItem(f"{r.n_used} · {(1 - r.art_frac) * 100:.0f}%")
-            it.setToolTip(f"사용 trial {r.n_used}개, 학습에 쓴 창 {(1 - r.art_frac) * 100:.0f}%"
+            it.setToolTip(f"사용 trial {r.n_used}개, 학습에 쓴 창 {(1 - r.art_frac) * 100:.0f}% (잘라냄 {r.clip_frac * 100:.0f}%)"
                           + (f" (기준 {r.art_thr:.0f} μV)" if np.isfinite(r.art_thr) else ""))
             t.setItem(i, 3, it)
             it = QTableWidgetItem(cfg.describe())

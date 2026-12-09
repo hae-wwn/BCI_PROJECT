@@ -8,7 +8,7 @@ from scipy.ndimage import uniform_filter1d
 from scipy.signal import sosfilt, welch
 
 from .config import PipelineConfig
-from .features import art_threshold, peak_amp
+from .features import art_threshold, channel_peaks, majority
 from .pipeline import bandpass_sos, offline_cache
 
 
@@ -40,10 +40,10 @@ def erd_analysis(rec, cfg: PipelineConfig, band=(8.0, 13.0), pre: float = 1.0, p
     bp = sosfilt(bandpass_sos(*band, fs=fs), P.clean, axis=0)
     power = uniform_filter1d(bp ** 2, size=max(1, round(smooth * fs)), axis=0)
 
-    cand = [(t, peak_amp(P.art[t.onset - npre:t.onset - npre + L])) for t in rec.task_trials
+    cand = [(t, channel_peaks(P.art[t.onset - npre:t.onset - npre + L])) for t in rec.task_trials
             if t.onset - npre >= 0 and t.onset - npre + L <= n]
-    thr = art_threshold((pk for _, pk in cand), cfg)
-    good = [t for t, pk in cand if pk <= thr]
+    thr = art_threshold([pk for _, pk in cand], cfg)
+    good = [t for t, pk in cand if not majority(pk > thr)]     # same rule as training
     excluded = len(cand) - len(good)
 
     out = []
