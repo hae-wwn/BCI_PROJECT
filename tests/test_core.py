@@ -168,3 +168,15 @@ def test_movement_vs_rest_target():
     assert cv.acc >= cv.chance
     m = train(rec, cfg.with_(feature="relpower"))
     assert m.cfg.feature == "bandpower" and m.cfg.classes == ("가만히", "움직임")
+
+
+def test_extend_merges_sessions():
+    a = simulate_session(5, fix=1.0, cue_dur=2.0, rest=(0.5, 0.5), seed=1, baseline=5)
+    b = simulate_session(5, fix=1.0, cue_dur=2.0, rest=(0.5, 0.5), seed=2, baseline=5)
+    n_a, tr_a = a.n, len(a.trials)
+    a.extend(b, gap=5.0)
+    assert len(a.trials) == tr_a + len(b.trials) and a.n == n_a + 5 * 250 + b.n
+    t0 = a.trials[tr_a]                                    # first trial of b, shifted
+    assert t0.onset == n_a + 5 * 250 + b.trials[0].onset
+    assert abs(a.data[n_a + 5 * 250] - a.data[n_a - 1]).max() < 1e-9   # no DC step at the junction
+    assert a.class_counts() == (10, 10)
