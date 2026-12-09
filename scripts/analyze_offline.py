@@ -81,7 +81,7 @@ def main(argv=None):
     cv = m.cv
     print(f"\nCV accuracy (trial)  : {cv.acc * 100:.1f}%   (chance level p<.05: {cv.chance * 100:.1f}%, n={cv.n_used})")
     print(f"CV accuracy (window) : {cv.win_acc * 100:.1f}%")
-    print(f"artifact windows     : {cv.art_frac * 100:.0f}% excluded (threshold {cv.art_thr:.0f} uV)")
+    print(f"artifact windows     : {cv.art_frac * 100:.0f}% excluded, {cv.clip_frac * 100:.0f}% clipped (threshold {cv.art_thr:.0f} uV)")
     print(f"confusion  true L -> L {cv.cm[0, 0]}  R {cv.cm[0, 1]} | true R -> L {cv.cm[1, 0]}  R {cv.cm[1, 1]}")
     print("LDA weights (z-scored features):")
     for n, w in zip(feature_names(cfg), m.clf[-1].coef_[0]):

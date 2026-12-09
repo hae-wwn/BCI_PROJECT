@@ -182,11 +182,14 @@ def test_extend_merges_sessions():
     assert a.class_counts() == (10, 10)
 
 
-@pytest.mark.parametrize("mode,lo,hi", [("auto", 0.07, 0.13), ("none", 0.0, 0.0)])
-def test_artifact_modes(rec, mode, lo, hi):
+@pytest.mark.parametrize("mode", ["auto", "none"])
+def test_artifact_modes(rec, mode):
     cv = cross_validate(rec, PipelineConfig(win=2.0, art_mode=mode, art_pct=10.0))
-    assert lo <= cv.art_frac <= hi
     assert np.isfinite(cv.art_thr) == (mode == "auto")
+    if mode == "auto":                    # majority rule keeps most windows, the rest are clipped
+        assert 0.0 < cv.art_frac < 0.10 and cv.clip_frac > 0.0
+    else:
+        assert cv.art_frac == 0.0 and cv.clip_frac == 0.0
     m = train(rec, PipelineConfig(win=2.0, art_mode=mode))
     assert m.art_thr == m.cv.art_thr
 
@@ -197,3 +200,21 @@ def test_artifact_settings_backward_compatible():
     assert PipelineConfig().art_mode == "auto"
     with pytest.raises(ValueError):
         PipelineConfig(art_mode="bogus").validate()
+
+
+def test_clip_one_channel_exclude_majority():
+    from bci.features import window_features
+    from bci.pipeline import Processed
+    rng = np.random.default_rng(0)
+    x = rng.normal(0, 5, (500, 2))
+    cfg = PipelineConfig(chans=(1, 3), feature="logvar")
+    P = lambda a: Processed(a, a, [], a)  # noqa: E731
+    ref = window_features(cfg, P(x), 0, 500, 50.0)
+    spk = x.copy()
+    spk[240:260, 0] += 400
+    raw = window_features(cfg, P(spk), 0, 500)
+    w = window_features(cfg, P(spk), 0, 500, 50.0)
+    assert not w.art and w.n_bad == 1
+    assert w.v[0] < raw.v[0] - 1.0 and abs(w.v[1] - ref.v[1]) < 1e-9
+    spk[240:260, 1] += 400
+    assert window_features(cfg, P(spk), 0, 500, 50.0).art

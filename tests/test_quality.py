@@ -54,4 +54,6 @@ def test_artifact_ignores_slow_drift_but_catches_blink():
     assert not is_artifact(drift, 80)
     blink = drift.copy()
     blink[:, 0] += 150 * np.exp(-((t - 0.5) / 0.05) ** 2)
-    assert is_artifact(blink, 80)
+    assert not is_artifact(blink, 80)                  # one of two channels: clipped, not excluded
+    blink[:, 1] += 150 * np.exp(-((t - 0.5) / 0.05) ** 2)
+    assert is_artifact(blink, 80)                      # majority of channels
