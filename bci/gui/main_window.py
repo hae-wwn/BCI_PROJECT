@@ -17,14 +17,15 @@ from PySide6.QtGui import QColor, QFont, QPainter
 from PySide6.QtWidgets import (QApplication, QCheckBox, QComboBox, QDoubleSpinBox, QFileDialog, QFormLayout,
                                QGridLayout, QGroupBox, QHBoxLayout, QLabel, QLineEdit, QMainWindow, QMessageBox,
                                QPlainTextEdit, QPushButton, QScrollArea, QSpinBox, QSplitter, QTableWidget,
-                               QTableWidgetItem, QTabWidget, QTextBrowser, QVBoxLayout, QWidget)
+                               QStackedWidget, QTableWidgetItem, QTabWidget, QTextBrowser, QVBoxLayout, QWidget)
 
 from .. import __version__, updater
 from . import sound
 from ..acquisition import Simulator, UnicornSerial, list_serial_ports
 from ..analysis import erd_analysis, psd
-from ..config import FEATURES, SPATIAL_FILTERS, PipelineConfig, parse_bands
+from ..config import FEATURES, SPATIAL_FILTERS, TARGETS, PipelineConfig, parse_bands
 from ..constants import CH_NAMES, FS, LEFT, REST, RIGHT
+from .apps import APPS
 from ..features import feature_names, window_features
 from ..model import compare_pipelines, train
 from ..pipeline import Pipeline, Processed, offline_cache
@@ -77,7 +78,12 @@ class ProbBar(QWidget):
         self.p = 0.5
         self.active = False
         self.dim = False
+        self.labels = ("← 왼손", "오른손 →")
         self.setMinimumHeight(38)
+
+    def set_labels(self, left: str, right: str):
+        self.labels = (left, right)
+        self.update()
 
     def set(self, p: float, dim: bool = False):
         self.p, self.dim = p, dim
@@ -99,8 +105,8 @@ class ProbBar(QWidget):
         g.setPen(QColor("#3a4050"))
         g.drawLine(w // 2, 0, w // 2, h)
         g.setPen(QColor("#8b93a7"))
-        g.drawText(10, h // 2 + 5, "← 왼팔")
-        g.drawText(w - 70, h // 2 + 5, "오른팔 →")
+        g.drawText(10, h // 2 + 5, self.labels[0])
+        g.drawText(w - 80, h // 2 + 5, self.labels[1])
 
 
 def _help(text: str) -> QLabel:
@@ -253,6 +259,166 @@ class MainWindow(QMainWindow):
         QProcess.startDetached(sys.executable, [a for a in sys.argv[1:] if a != "--reset-updates"])
         QApplication.quit()
 
+    # ================================================================= applications
+    def _build_apps_tab(self):
+        w = QWidget()
+        al = QVBoxLayout(w)
+        r1 = QHBoxLayout()
+        self.cb_app = QComboBox()
+        for A in APPS:
+            self.cb_app.addItem(f"{A.name}  ({'왼손/오른손' if A.target == 'lr' else '움직임/가만히'} 모델)")
+        self.btn_app = QPushButton("▶ 시작")
+        self.btn_app.setObjectName("primary")
+        self.btn_app.setFixedWidth(100)
+        self.ck_kb = QCheckBox("키보드로 테스트 (← → / Space)")
+        self.ck_kb.setToolTip("헤드셋·모델 없이 앱 동작을 확인합니다. ←/→ = 왼손/오른손, Space = 움직임")
+        self.ck_udp = QCheckBox("UDP 출력 :5005")
+        self.ck_udp.setToolTip("판정 결과를 127.0.0.1:5005로 JSON 전송 {t, target, classes, p, valid} — 다른 프로그램(Unity 등)에서 사용")
+        for x in (QLabel("앱"), self.cb_app, self.btn_app, self.ck_kb, self.ck_udp):
+            r1.addWidget(x)
+        r1.addStretch(1)
+        r2 = QHBoxLayout()
+        self.sp_gain, self.sp_dead = _dspin(0.6, 0.1, 3.0, 0.1, 1), _dspin(0.10, 0.0, 0.6, 0.05, 2)
+        self.sp_th, self.sp_dwell = _dspin(0.65, 0.5, 0.95, 0.05, 2), _dspin(1.5, 0.3, 5.0, 0.1, 1)
+        self.cb_lamp = QComboBox()
+        self.cb_lamp.addItems(["움직이면 켜고/끄기", "움직이는 동안 켜짐"])
+        self.sp_gain.setToolTip("확신도 100%일 때 이동 속도")
+        self.sp_dead.setToolTip("|2p−1|이 이 값보다 작으면 움직이지 않음 (애매한 판정 무시)")
+        self.sp_th.setToolTip("P(움직임)이 이 값 이상이면 '움직임'으로 봄")
+        self.sp_dwell.setToolTip("기준 이상이 이 시간만큼 유지되면 스위치 전환")
+        self.app_params = {}
+        for lab, wdg, key in (("속도", self.sp_gain, "lr"), ("데드존", self.sp_dead, "lr"),
+                              ("기준 P", self.sp_th, "move"), ("유지(s)", self.sp_dwell, "move"), ("방식", self.cb_lamp, "move")):
+            lb = QLabel(lab)
+            r2.addWidget(lb)
+            r2.addWidget(wdg)
+            self.app_params.setdefault(key, []).extend([lb, wdg])
+        r2.addStretch(1)
+        al.addLayout(r1)
+        al.addLayout(r2)
+        self.app_stack = QStackedWidget()
+        self.app_stack.setFocusPolicy(Qt.StrongFocus)
+        self.apps = [A() for A in APPS]
+        for a in self.apps:
+            self.app_stack.addWidget(a)
+        al.addWidget(self.app_stack, 1)
+        self.lb_app = _help("")
+        al.addWidget(self.lb_app)
+        self.tabs.addTab(w, "응용")
+        self._keys = set()
+        self._udp = None
+        self.t_kb = QTimer(self, interval=100, timeout=self._kb_tick)
+        self.cb_app.currentIndexChanged.connect(self._app_changed)
+        self.btn_app.clicked.connect(self._toggle_app)
+        for wdg in (self.sp_gain, self.sp_dead, self.sp_th, self.sp_dwell):
+            wdg.valueChanged.connect(self._app_params)
+        self.cb_lamp.currentIndexChanged.connect(self._app_params)
+        self._app_changed()
+
+    @property
+    def app(self):
+        return self.apps[self.cb_app.currentIndex()]
+
+    def _app_changed(self, *_):
+        for a in self.apps:
+            if a.running:
+                self._stop_app(a)
+        self.app_stack.setCurrentIndex(self.cb_app.currentIndex())
+        for key, ws in self.app_params.items():
+            for x in ws:
+                x.setVisible(key == self.app.target)
+        self.lb_app.setText({
+            "lr": "왼손/오른손 모델 필요 · 판정 확률만큼 이동 (틀려도 누적되면 목표에 도달). 큐 소리가 켜져 있으면 목표 방향을 소리로 알려줘요.",
+            "move": "움직임/가만히 모델 필요 · P(움직임)이 기준 이상으로 '유지' 시간만큼 계속되면 조명 전환, 이후 3초 대기."}[self.app.target])
+
+    def _app_params(self, *_):
+        for a in self.apps:
+            a.gain, a.dead = self.sp_gain.value(), self.sp_dead.value()
+            a.sounds = self.ck_beep.isChecked()
+            if hasattr(a, "threshold"):
+                a.threshold, a.dwell = self.sp_th.value(), self.sp_dwell.value()
+                a.mode = "toggle" if self.cb_lamp.currentIndex() == 0 else "hold"
+
+    def _toggle_app(self):
+        app = self.app
+        if app.running:
+            self._stop_app(app)
+            return
+        kb = self.ck_kb.isChecked()
+        if not kb:
+            if not (self.connected() and self.model is not None):
+                self._err("헤드셋 연결과 학습된 모델이 필요합니다. (헤드셋 없이 확인하려면 '키보드로 테스트')")
+                return
+            if self.mode != "idle":
+                self._err("진행 중인 작업을 먼저 끝내세요.")
+                return
+            if self.model.cfg.target != app.target:
+                want = "왼손/오른손" if app.target == "lr" else "움직임/가만히"
+                self.log(f"주의: 이 앱은 '{want}' 모델용입니다. 지금 모델은 '{TARGETS[self.model.cfg.target]}'.")
+            self.mode = "app"
+            self.prob_ema = 0.5
+        self._app_params()
+        app.start()
+        if kb:
+            self.prob.set_labels(*(("← 가만히", "움직임 →") if app.target == "move" else ("← 왼손", "오른손 →")))
+            self.t_kb.start()
+        self.app_stack.setFocus()
+        self.btn_app.setText("■ 정지")
+        self.btn_app.setObjectName("stop")
+        self.btn_app.setStyle(self.btn_app.style())
+        self.log(f"{app.name} 시작 ({'키보드' if kb else 'EEG 디코더'})")
+        self._update_ui()
+
+    def _stop_app(self, app=None):
+        app = app or self.app
+        app.stop()
+        self.t_kb.stop()
+        if self.mode == "app":
+            self.mode = "idle"
+        self.btn_app.setText("▶ 시작")
+        self.btn_app.setObjectName("primary")
+        self.btn_app.setStyle(self.btn_app.style())
+        if app.stats():
+            self.log(f"{app.name} 종료 — {app.stats()}")
+        self._update_ui()
+
+    def _kb_tick(self):
+        a = self.app
+        if a.target == "move":
+            p = 0.9 if Qt.Key_Space in self._keys else 0.2
+        else:
+            p = 0.1 if Qt.Key_Left in self._keys else 0.9 if Qt.Key_Right in self._keys else 0.5
+        a.feed(p)
+        self.prob.set(p)
+
+    def keyPressEvent(self, ev):
+        if self.ck_kb.isChecked() and self.app.running and ev.key() in (Qt.Key_Left, Qt.Key_Right, Qt.Key_Space):
+            self._keys.add(ev.key())
+            return
+        super().keyPressEvent(ev)
+
+    def keyReleaseEvent(self, ev):
+        if ev.key() in self._keys:
+            self._keys.discard(ev.key())
+            return
+        super().keyReleaseEvent(ev)
+
+    def _emit_decision(self, p):
+        # decoder output (P(class 1) or None) -> running app and optional UDP
+        if self.mode == "app" and self.app.running and not self.ck_kb.isChecked():
+            self.app.feed(p)
+        if self.ck_udp.isChecked() and self.model is not None:
+            import json
+            import socket
+            if self._udp is None:
+                self._udp = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+            msg = {"t": time.time(), "target": self.model.cfg.target, "classes": list(self.model.cfg.classes),
+                   "p": None if p is None else round(float(p), 4), "valid": p is not None}
+            try:
+                self._udp.sendto(json.dumps(msg, ensure_ascii=False).encode(), ("127.0.0.1", 5005))
+            except OSError:
+                pass
+
     # ================================================================= UI building
     def _build_ui(self):
         pg.setConfigOptions(antialias=True, background="#0a0c10", foreground="#8b93a7")
@@ -359,10 +525,15 @@ class MainWindow(QMainWindow):
         f.addRow("특징", self.cb_feat)
         self.le_bands = QLineEdit("8-13, 13-30")
         f.addRow("세부 대역", self.le_bands)
-        self.sp_win = _dspin(1.0, 0.5, 3.0, 0.25, 2)
+        self.sp_win = _dspin(2.0, 0.5, 3.0, 0.25, 2)
         f.addRow("분석 창 (s)", self.sp_win)
         self.sp_lam = _dspin(0.1, 0.0, 1.0, 0.05, 2)
         f.addRow("LDA shrinkage λ", self.sp_lam)
+        self.cb_target = QComboBox()
+        for k, v in TARGETS.items():
+            self.cb_target.addItem(v, k)
+        self.cb_target.setToolTip("왼손/오른손: 어느 손인지 · 움직임/가만히: 움직였는지 (기준선과 큐 직전 구간을 '가만히'로 사용)")
+        f.addRow("분류 대상", self.cb_target)
         sv.addWidget(g)
 
         # paradigm
@@ -565,6 +736,7 @@ class MainWindow(QMainWindow):
         self.log_box = QPlainTextEdit()
         self.log_box.setReadOnly(True)
         self.log_box.setStyleSheet("font-family:Consolas,Menlo,monospace;font-size:11px;color:#8b93a7;")
+        self._build_apps_tab()
         self.tabs.addTab(self.log_box, "로그")
 
         root.addWidget(right)
@@ -590,7 +762,7 @@ class MainWindow(QMainWindow):
             wdg.toggled.connect(self._settings_changed)
         for wdg in (self.sp_hp, self.sp_lo, self.sp_hi, self.sp_art, self.sp_win, self.sp_lam):
             wdg.valueChanged.connect(self._settings_changed)
-        for wdg in (self.cb_notch, self.cb_spatial, self.cb_feat):
+        for wdg in (self.cb_notch, self.cb_spatial, self.cb_feat, self.cb_target):
             wdg.currentIndexChanged.connect(self._settings_changed)
         self.le_bands.editingFinished.connect(self._settings_changed)
         self._refresh_ports()
@@ -608,7 +780,7 @@ class MainWindow(QMainWindow):
             bandpass=self.ck_bp.isChecked(), bp_lo=self.sp_lo.value(), bp_hi=self.sp_hi.value(),
             artifact=self.ck_art.isChecked(), art_thr=self.sp_art.value(),
             feature=self.cb_feat.currentData(), bands=parse_bands(self.le_bands.text()),
-            win=self.sp_win.value(), shrinkage=self.sp_lam.value())
+            win=self.sp_win.value(), shrinkage=self.sp_lam.value(), target=self.cb_target.currentData())
 
     def connected(self) -> bool:
         return self.source is not None and self.source.is_alive()
@@ -661,6 +833,8 @@ class MainWindow(QMainWindow):
 
     def _disconnect(self):
         self.quality = None
+        if self.mode == "app":
+            self._stop_app()
         if self.source is not None:
             self.source.stop()
             self.source.join(timeout=1.0)
@@ -844,7 +1018,7 @@ class MainWindow(QMainWindow):
     # ================================================================= decoding
     def _decode_tick(self):
         m, o = self.model, self.online
-        if m is None or o is None or self.mode not in ("online", "test") or o["filled"] < o["W"] + FS:
+        if m is None or o is None or self.mode not in ("online", "test", "app") or o["filled"] < o["W"] + FS:
             return
         W = o["W"]
         P = Processed(o["clean"].last(W), o["proc"].last(W), [r.last(W) for r in o["fb"]], o["art"].last(W))
@@ -861,12 +1035,15 @@ class MainWindow(QMainWindow):
         if w.art:
             self.lb_prob.setText("⚠ 아티팩트 감지 — 판정 보류")
             self.prob.set(self.prob_ema, dim=True)
+            self._emit_decision(None)
             return
         d = m.decision(w)
         p = 1 / (1 + np.exp(-d))
         self.prob_ema = 0.7 * self.prob_ema + 0.3 * p
         self.prob.set(self.prob_ema)
-        self.lb_prob.setText(f"P(오른팔) = {self.prob_ema:.2f}  →  {'왼팔' if self.prob_ema < 0.5 else '오른팔'}")
+        c0, c1 = m.cfg.classes
+        self.lb_prob.setText(f"P({c1}) = {self.prob_ema:.2f}  →  {c0 if self.prob_ema < 0.5 else c1}")
+        self._emit_decision(self.prob_ema)
         T = self.test_trial
         if T and self.rec.n - T["onset"] >= round((0.5 + m.cfg.win) * FS):
             T["dec"].append(d)
@@ -879,7 +1056,8 @@ class MainWindow(QMainWindow):
             self.mode = "online"
             self.prob_ema = 0.5
             verb = "움직여" if self.cb_task.currentIndex() == 0 else "상상해"
-            self._stim("◎", f"왼팔/오른팔을 자유롭게 {verb} 보세요")
+            self._stim("◎", f"왼손/오른손을 자유롭게 {verb} 보세요" if self.model.cfg.target == "lr"
+                       else f"움직이거나 가만히 있어 보세요 ({verb})")
         self._update_ui()
 
     # ================================================================= paradigm (generator + QTimer)
@@ -936,10 +1114,18 @@ class MainWindow(QMainWindow):
             self._set_cue("rest")
             yield self.sp_fix.value() * 1000
             onset = self.rec.n
-            self._stim("→" if lab else "←", f"{'오른팔' if lab else '왼팔'}을 {verb}", C_RIGHT if lab else C_LEFT)
-            if self.ck_beep.isChecked():
-                sound.play("right" if lab else "left")
-            self._set_cue("R" if lab else "L")
+            move_test = kind == "test" and self.model is not None and self.model.cfg.target == "move"
+            hand = random.randint(0, 1) if move_test else lab          # move test: lab = 1 move / 0 rest
+            if move_test and lab == 0:
+                self._stim("●", "가만히 있으세요", "#c9cdd8")
+                if self.ck_beep.isChecked():
+                    sound.play("rest")
+                self._set_cue("rest")
+            else:
+                self._stim("→" if hand else "←", f"{'오른손' if hand else '왼손'}을 {verb}", C_RIGHT if hand else C_LEFT)
+                if self.ck_beep.isChecked():
+                    sound.play("right" if hand else "left")
+                self._set_cue("R" if hand else "L")
             if kind == "test":
                 self.test_trial = {"label": lab, "onset": onset, "dec": []}
                 self.prob_ema = 0.5
@@ -956,7 +1142,8 @@ class MainWindow(QMainWindow):
                     ok = pred == T["label"]
                     self.test_res.append(ok)
                     sub = ("✓ 맞음" if ok else "✗ 틀림") + " — 휴식"
-                    self.log(f"test {i + 1}: 정답 {'R' if lab else 'L'} / 예측 {'R' if pred else 'L'} "
+                    c0, c1 = self.model.cfg.classes
+                    self.log(f"test {i + 1}: 정답 {c1 if lab else c0} / 예측 {c1 if pred else c0} "
                              f"(누적 {np.mean(self.test_res) * 100:.0f}%)")
                 else:
                     sub = "판정 불가 (아티팩트) — 휴식"
@@ -991,6 +1178,9 @@ class MainWindow(QMainWindow):
         self.model = m
         self._rebuild_online()
         cv = m.cv
+        cfg = m.cfg                                     # effective config actually trained
+        c0, c1 = cfg.classes
+        self.prob.set_labels(f"← {c0}", f"{c1} →")
         names = feature_names(cfg)
         X = [(t.label, np.mean([m.features(w) for w in t.clean], axis=0)) for t in cv.trials]
         mL = np.mean([x for l, x in X if l == 0], axis=0)
@@ -1002,16 +1192,16 @@ class MainWindow(QMainWindow):
                        for n, a, b, w in zip(names, mL, mR, coef))
         self.res_text.setHtml(f"""
           <p style='color:#8b93a7'>{cfg.describe()}</p>
-          <p>사용 trial: L {cv.n_left} / R {cv.n_right} <span style='color:#8b93a7'>(전체 {cv.n_total}, 아티팩트 창 {cv.art_frac * 100:.0f}% 제외)</span></p>
+          <p>사용 trial: {c0} {cv.n_left} / {c1} {cv.n_right} <span style='color:#8b93a7'>(전체 {cv.n_total}, 아티팩트 창 {cv.art_frac * 100:.0f}% 제외)</span></p>
           <p>CV 정확도 <b style='font-size:24px;color:{col}'>{cv.acc * 100:.1f}%</b> &nbsp; 창 단위 {cv.win_acc * 100:.1f}%
              <span style='color:#8b93a7'>(실시간 판정에 가까운 값)</span></p>
           <p>우연 수준: {cv.chance * 100:.1f}% 이상이어야 유의 (p&lt;.05, n={cv.n_used})</p>
-          <p>혼동행렬: 실제 L → L {cv.cm[0, 0]} · R {cv.cm[0, 1]} &nbsp;|&nbsp; 실제 R → L {cv.cm[1, 0]} · R {cv.cm[1, 1]}</p>
-          <table cellpadding='4'><tr style='color:#8b93a7'><td>특징</td><td>왼팔 평균</td><td>오른팔 평균</td><td>LDA 가중치(z)</td></tr>{rows}</table>""")
+          <p>혼동행렬: 실제 {c0} → {c0} {cv.cm[0, 0]} · {c1} {cv.cm[0, 1]} &nbsp;|&nbsp; 실제 {c1} → {c0} {cv.cm[1, 0]} · {c1} {cv.cm[1, 1]}</p>
+          <table cellpadding='4'><tr style='color:#8b93a7'><td>특징</td><td>{c0} 평균</td><td>{c1} 평균</td><td>LDA 가중치(z)</td></tr>{rows}</table>""")
         a, b = (0, len(cfg.bands)) if cfg.feature in ("bandpower", "relpower") and len(cfg.chans) >= 2 else (0, len(names) - 1)
         self.sc_plot.clear()
         self.sc_plot.addLegend()
-        for lab, color, nm in ((0, C_LEFT, "왼팔"), (1, C_RIGHT, "오른팔")):
+        for lab, color, nm in ((0, C_LEFT, c0), (1, C_RIGHT, c1)):
             pts = np.array([x for l, x in X if l == lab])
             self.sc_plot.plot(pts[:, a], pts[:, b], pen=None, symbol="o", symbolBrush=color, symbolPen=None, symbolSize=8, name=nm)
         self.sc_plot.setLabel("bottom", names[a])
@@ -1074,7 +1264,8 @@ class MainWindow(QMainWindow):
 
     def _apply_cfg(self, cfg: PipelineConfig):
         widgets = [*self.ch_boxes, self.ck_hp, self.sp_hp, self.ck_notch, self.cb_notch, self.cb_spatial, self.ck_bp,
-                   self.sp_lo, self.sp_hi, self.ck_art, self.sp_art, self.cb_feat, self.le_bands, self.sp_win, self.sp_lam]
+                   self.sp_lo, self.sp_hi, self.ck_art, self.sp_art, self.cb_feat, self.le_bands, self.sp_win, self.sp_lam,
+                   self.cb_target]
         for wdg in widgets:
             wdg.blockSignals(True)
         for i, cb in enumerate(self.ch_boxes):
@@ -1087,6 +1278,7 @@ class MainWindow(QMainWindow):
         self.cb_feat.setCurrentIndex(self.cb_feat.findData(cfg.feature))
         self.le_bands.setText(", ".join(f"{a:g}-{b:g}" for a, b in cfg.bands))
         self.sp_win.setValue(cfg.win); self.sp_lam.setValue(cfg.shrinkage)
+        self.cb_target.setCurrentIndex(self.cb_target.findData(cfg.target))
         for wdg in widgets:
             wdg.blockSignals(False)
         self._settings_changed()
@@ -1246,7 +1438,7 @@ class MainWindow(QMainWindow):
         for b in (self.btn_load, self.btn_clear):
             b.setEnabled(not busy)
         self.le_bands.setEnabled(self.cb_feat.currentData() in ("bandpower", "relpower"))
-        live = self.mode in ("online", "test")
+        live = self.mode in ("online", "test", "app") or (self.app.running and self.ck_kb.isChecked())
         self.prob.active = live
         self.prob.update()
         if not live:
