@@ -117,6 +117,10 @@ class Cursor1D(AppBase):
     name = "1D cursor"
     TIMEOUT = 20.0
 
+    def __init__(self):
+        super().__init__()
+        self.reset()                 # counters exist before the first paint
+
     def reset(self):
         self.hits = self.misses = self.timeouts = 0
         self.times = []
@@ -199,6 +203,7 @@ class Pong(AppBase):
         super().__init__()
         self.speed = 0.28        # court heights / s
         self.paddle_w = 0.24
+        self.reset()
 
     def reset(self):
         self.hits = self.misses = 0
@@ -270,6 +275,7 @@ class LampSwitch(AppBase):
         self.threshold = 0.65
         self.dwell = 1.5
         self.refractory = 3.0
+        self.reset()
 
     def reset(self):
         self.on = False
