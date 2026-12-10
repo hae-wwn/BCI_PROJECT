@@ -20,7 +20,7 @@ from .constants import CH_NAMES, FS, N_EEG
 from .pipeline import SosFilter, bandpass_sos
 
 GOOD, WARN, BAD = 0, 1, 2
-LEVEL_NAME = {GOOD: "좋음", WARN: "주의", BAD: "나쁨"}
+LEVEL_NAME = {GOOD: "Good", WARN: "Check", BAD: "Bad"}
 ART_THR = 300.0
 
 
@@ -44,12 +44,12 @@ class ChannelQuality:
     def reason(self) -> str:
         r = []
         if self.peak > ART_THR:
-            r.append("튐/움직임")
+            r.append("spike/movement")
         if self.rms >= 30:
-            r.append("8–30 Hz 진폭 큼")
+            r.append("large 8–30 Hz amplitude")
         if self.line_rel > 2.5 and self.line > 100:
-            r.append("전원 잡음이 다른 채널보다 큼(접촉 확인)")
-        return ", ".join(r) or "정상"
+            r.append("more mains noise than other channels (check contact)")
+        return ", ".join(r) or "OK"
 
 
 def _levels(rms, line, peak):

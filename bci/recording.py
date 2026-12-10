@@ -52,7 +52,7 @@ class Recording:
         flat gap is inserted so filters settle before its first trial.
         """
         if other.fs != self.fs:
-            raise ValueError("샘플링 주파수가 다른 녹화는 합칠 수 없습니다")
+            raise ValueError("Recordings with different sampling rates cannot be merged")
         d = other.data
         if not len(d):
             return
@@ -106,7 +106,7 @@ class Recording:
     def calibration_segment(self, pre: float = 5.0, post: float = 3.0) -> "Recording":
         """Only the calibration part: first cue - pre  …  last cue end + post (s)."""
         if not self.trials:
-            raise ValueError("녹화된 trial이 없습니다")
+            raise ValueError("No trials recorded")
         first = min(t.onset for t in self.trials)
         last = max(t.onset + round(t.dur * self.fs) for t in self.trials)
         return self.crop(first - round(pre * self.fs), last + round(post * self.fs))
