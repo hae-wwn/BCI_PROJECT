@@ -1,5 +1,5 @@
 # PyInstaller spec — build with:  pyinstaller bci_mi.spec --noconfirm
-# Produces dist/BCI_MI/BCI_MI(.exe) (one-folder build: faster start, fewer antivirus false positives)
+# Produces dist/MI_DECODER/MI_DECODER(.exe) (one-folder build: faster start, fewer antivirus false positives)
 from PyInstaller.utils.hooks import collect_submodules
 
 hidden = collect_submodules("sklearn.utils") + [
@@ -26,5 +26,5 @@ a = Analysis(
               "PySide6.QtRemoteObjects", "PySide6.QtScxml", "PySide6.QtHttpServer", "PySide6.QtWebSockets"],
 )
 pyz = PYZ(a.pure)
-exe = EXE(pyz, a.scripts, [], exclude_binaries=True, name="BCI_MI", console=False)
-coll = COLLECT(exe, a.binaries, a.datas, name="BCI_MI")
+exe = EXE(pyz, a.scripts, [], exclude_binaries=True, name="MI_DECODER", console=False, icon="assets/mi_decoder.ico")
+coll = COLLECT(exe, a.binaries, a.datas, name="MI_DECODER")
