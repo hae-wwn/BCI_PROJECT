@@ -92,20 +92,20 @@ def validate_code_zip(path: Path) -> None:
     with zipfile.ZipFile(path) as z:
         names = set(z.namelist())
         if "bci/__init__.py" not in names or z.testzip() is not None:
-            raise ValueError("업데이트 파일이 올바르지 않습니다")
+            raise ValueError("Invalid update file")
 
 
 def install_code_update(info: UpdateInfo, folder: Path | None = None) -> Path:
     """Download, verify and stage a code update. Takes effect on next start."""
     if info.kind != "code" or not info.code_url:
-        raise ValueError("코드 업데이트가 아닙니다")
+        raise ValueError("Not a code update")
     folder = folder or updates_dir()
     folder.mkdir(parents=True, exist_ok=True)
     data = _download(info.code_url)
     if info.sha_url:
         expected = _download(info.sha_url).decode().split()[0].strip().lower()
         if hashlib.sha256(data).hexdigest() != expected:
-            raise ValueError("다운로드한 파일의 해시가 맞지 않습니다")
+            raise ValueError("Downloaded file hash does not match")
     dst = folder / f"bci-code-{info.version}.zip"
     tmp = dst.with_suffix(".part")
     tmp.write_bytes(data)

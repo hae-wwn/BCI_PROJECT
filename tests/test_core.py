@@ -118,7 +118,7 @@ def test_calibration_export_roundtrip(tmp_path, rec):
     assert len(seg.trials) == len(rec.trials) and seg.duration < rec.duration - 55
     first = rec.trials[0]
     np.testing.assert_allclose(seg.data[seg.trials[0].onset], rec.data[first.onset])   # cue still aligned
-    seg.meta.update({"subject": "S01", "task": "움직임 상상 (MI)"})
+    seg.meta.update({"subject": "S01", "task": "Motor imagery (MI)"})
     seg.save(tmp_path / "share.npz")
     r2 = Recording.load(tmp_path / "share.npz")
     assert r2.meta["subject"] == "S01" and r2.class_counts() == seg.class_counts()
@@ -167,7 +167,7 @@ def test_movement_vs_rest_target():
     cv = cross_validate(rec, cfg)
     assert cv.acc >= cv.chance
     m = train(rec, cfg.with_(feature="relpower"))
-    assert m.cfg.feature == "bandpower" and m.cfg.classes == ("가만히", "움직임")
+    assert m.cfg.feature == "bandpower" and m.cfg.classes == ("Rest", "Movement")
 
 
 def test_extend_merges_sessions():
