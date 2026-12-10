@@ -30,7 +30,7 @@ def test_mains_relative_and_pops():
     x[:, 0] += 600 * np.sin(2 * np.pi * 60 * t)         # much more mains on Fz -> contact warning
     x[1400:, 1] += 3000                                 # electrode pop on C3
     m = run(x)
-    assert m[0].level == WARN and "전원" in m[0].reason()
+    assert m[0].level == WARN and "mains" in m[0].reason()
     assert m[1].level == BAD and m[1].peak > 300
     assert m[3].level == GOOD
 

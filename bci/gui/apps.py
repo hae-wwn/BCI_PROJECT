@@ -94,7 +94,7 @@ class AppBase(QWidget):
         g.setPen(QColor(color))
         g.drawText(QPointF(x, y), s)
 
-    def _input_bar(self, g, y, left="← 왼손", right="오른손 →"):
+    def _input_bar(self, g, y, left="← Left", right="Right →"):
         w = self.width()
         x0, x1 = 20, w - 20
         g.setPen(Qt.NoPen)
@@ -110,12 +110,16 @@ class AppBase(QWidget):
         self._text(g, x0, y + 28, left)
         self._text(g, x1 - 70, y + 28, right)
         if not self.valid and self.running:
-            self._text(g, (x0 + x1) / 2 - 40, y + 28, "판정 보류", C_BAD)
+            self._text(g, (x0 + x1) / 2 - 40, y + 28, "no decision", C_BAD)
 
 
 class Cursor1D(AppBase):
-    name = "1D 커서"
+    name = "1D cursor"
     TIMEOUT = 20.0
+
+    def __init__(self):
+        super().__init__()
+        self.reset()                 # counters exist before the first paint
 
     def reset(self):
         self.hits = self.misses = self.timeouts = 0
@@ -161,7 +165,7 @@ class Cursor1D(AppBase):
         n = self.hits + self.misses + self.timeouts
         acc = f"{100 * self.hits / n:.0f}%" if n else "–"
         t = f"{sum(self.times) / len(self.times):.1f}s" if self.times else "–"
-        return f"성공 {self.hits} · 반대쪽 {self.misses} · 시간초과 {self.timeouts} · 성공률 {acc} · 평균 {t}"
+        return f"hits {self.hits} · wrong side {self.misses} · timeouts {self.timeouts} · success {acc} · mean time {t}"
 
     def paintEvent(self, _):
         g = QPainter(self)
@@ -181,24 +185,25 @@ class Cursor1D(AppBase):
             color = {"hit": C_OK, "miss": C_BAD, "timeout": C_MUT}.get(self.result, "#e7e9ef")
             g.setBrush(QColor(color))
             g.drawEllipse(QPointF(X(self.x), yc), 16, 16)
-            msg = {"hit": "성공!", "miss": "반대쪽", "timeout": "시간 초과"}.get(self.result)
+            msg = {"hit": "Hit!", "miss": "Wrong side", "timeout": "Time out"}.get(self.result)
             if msg:
                 self._text(g, w / 2 - 30, yc - 40, msg, color, 16, True)
             elif time.perf_counter() < self.pause_until:
-                self._text(g, w / 2 - 70, yc - 40, f"목표: {'오른쪽 →' if self.goal > 0 else '← 왼쪽'}", C_MUT, 13)
+                self._text(g, w / 2 - 70, yc - 40, f"Target: {'right →' if self.goal > 0 else '← left'}", C_MUT, 13)
         else:
-            self._text(g, w / 2 - 110, yc + 6, "▶ 시작을 누르세요", C_MUT, 14)
+            self._text(g, w / 2 - 110, yc + 6, "Press ▶ Start", C_MUT, 14)
         self._input_bar(g, h * 0.70)
         self._text(g, 20, h - 12, self.stats() if self.running or self.hits + self.misses else "", "#c9cdd8")
 
 
 class Pong(AppBase):
-    name = "Pong 패들"
+    name = "Pong paddle"
 
     def __init__(self):
         super().__init__()
         self.speed = 0.28        # court heights / s
         self.paddle_w = 0.24
+        self.reset()
 
     def reset(self):
         self.hits = self.misses = 0
@@ -236,7 +241,7 @@ class Pong(AppBase):
 
     def stats(self):
         n = self.hits + self.misses
-        return f"받아냄 {self.hits} · 놓침 {self.misses}" + (f" · {100 * self.hits / n:.0f}%" if n else "")
+        return f"returned {self.hits} · missed {self.misses}" + (f" · {100 * self.hits / n:.0f}%" if n else "")
 
     def paintEvent(self, _):
         g = QPainter(self)
@@ -255,13 +260,13 @@ class Pong(AppBase):
             g.setBrush(QColor(C_LEFT if self.command() < 0 else C_RIGHT if self.command() > 0 else "#c9cdd8"))
             g.drawRoundedRect(QRectF(X(self.px - self.paddle_w / 2), Y(0.92), court.width() * self.paddle_w, 10), 4, 4)
         else:
-            self._text(g, w / 2 - 110, h / 2, "▶ 시작을 누르세요", C_MUT, 14)
+            self._text(g, w / 2 - 110, h / 2, "Press ▶ Start", C_MUT, 14)
         self._input_bar(g, h + 8)
         self._text(g, w - 260, 30, self.stats() if self.running else "", "#c9cdd8", 12)
 
 
 class LampSwitch(AppBase):
-    name = "조명 스위치"
+    name = "Lamp switch"
     target = "move"
 
     def __init__(self):
@@ -270,6 +275,7 @@ class LampSwitch(AppBase):
         self.threshold = 0.65
         self.dwell = 1.5
         self.refractory = 3.0
+        self.reset()
 
     def reset(self):
         self.on = False
@@ -299,7 +305,7 @@ class LampSwitch(AppBase):
                 sound.play("right" if self.on else "left")
 
     def stats(self):
-        return f"전환 {self.toggles}회 · {'켜짐' if self.on else '꺼짐'} · 모드 {'움직이면 전환' if self.mode == 'toggle' else '움직이는 동안 켜짐'}"
+        return f"toggles {self.toggles} · {'on' if self.on else 'off'} · mode {'toggle on movement' if self.mode == 'toggle' else 'on while moving'}"
 
     def paintEvent(self, _):
         g = QPainter(self)
@@ -325,10 +331,10 @@ class LampSwitch(AppBase):
             g.drawArc(QRectF(c.x() - r - 14, c.y() - r - 14, 2 * r + 28, 2 * r + 28), 90 * 16,
                       -int(360 * 16 * self.acc / self.dwell))
             if time.perf_counter() < self.block_until:
-                self._text(g, w / 2 - 40, c.y() + r * 1.9, "잠시 대기", C_MUT)
+                self._text(g, w / 2 - 40, c.y() + r * 1.9, "wait", C_MUT)
         if not self.running:
-            self._text(g, w / 2 - 110, h * 0.75, "▶ 시작을 누르세요", C_MUT, 14)
-        self._input_bar(g, h * 0.78, "가만히", "움직임 →")
+            self._text(g, w / 2 - 110, h * 0.75, "Press ▶ Start", C_MUT, 14)
+        self._input_bar(g, h * 0.78, "Rest", "Movement →")
         # threshold marker
         x = 20 + (w - 40) * self.threshold
         g.setPen(QPen(QColor("#ffd66b"), 2))

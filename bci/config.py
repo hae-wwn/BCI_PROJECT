@@ -5,11 +5,11 @@ from dataclasses import asdict, dataclass, replace
 
 from .constants import CH_NAMES
 
-SPATIAL_FILTERS = {"none": "없음", "car": "CAR", "lap": "Laplacian(근사)", "cz": "Cz 재참조"}
-TARGETS = {"lr": "왼손 / 오른손", "move": "움직임 / 가만히"}
-TARGET_CLASSES = {"lr": ("왼손", "오른손"), "move": ("가만히", "움직임")}
-ART_MODES = {"auto": "자동 (상위 %)", "fixed": "고정 (μV)", "none": "제외 안 함"}
-FEATURES = {"bandpower": "대역별 log-power", "relpower": "대역별 log-power (기준선 대비)",
+SPATIAL_FILTERS = {"none": "None", "car": "CAR", "lap": "Laplacian (approx.)", "cz": "Cz re-reference"}
+TARGETS = {"lr": "Left / Right hand", "move": "Movement / Rest"}
+TARGET_CLASSES = {"lr": ("Left", "Right"), "move": ("Rest", "Movement")}
+ART_MODES = {"auto": "Auto (top %)", "fixed": "Fixed (μV)", "none": "Off"}
+FEATURES = {"bandpower": "Band log-power", "relpower": "Band log-power (vs. baseline)",
             "logvar": "log-variance", "csp": "CSP + log-variance"}
 
 
@@ -35,11 +35,11 @@ class PipelineConfig:
 
     def validate(self) -> None:
         if not self.chans:
-            raise ValueError("채널을 하나 이상 선택하세요")
+            raise ValueError("Select at least one channel")
         if self.feature == "csp" and len(self.chans) < 2:
-            raise ValueError("CSP는 채널이 2개 이상 필요합니다")
+            raise ValueError("CSP needs at least 2 channels")
         if self.feature in ("bandpower", "relpower") and not self.bands:
-            raise ValueError("세부 대역을 하나 이상 지정하세요 (예: 8-13, 13-30)")
+            raise ValueError("Enter at least one sub-band (e.g. 8-13, 13-30)")
         if self.spatial not in SPATIAL_FILTERS:
             raise ValueError(f"unknown spatial filter {self.spatial}")
         if self.feature not in FEATURES:
@@ -80,11 +80,11 @@ class PipelineConfig:
         return cls(**{k: v for k, v in d.items() if k in cls.__dataclass_fields__})
 
     def describe(self) -> str:
-        s = (["[움직임/가만히]"] if self.target == "move" else []) + ["/".join(CH_NAMES[c] for c in self.chans)]
+        s = (["[move/rest]"] if self.target == "move" else []) + ["/".join(CH_NAMES[c] for c in self.chans)]
         if self.hp:
             s.append(f"HP {self.hp_freq:g}Hz")
         if self.notch:
-            s.append(f"노치 {self.notch_freq:g}")
+            s.append(f"notch {self.notch_freq:g}")
         if self.spatial != "none":
             s.append(SPATIAL_FILTERS[self.spatial])
         if self.bandpass:
@@ -92,7 +92,7 @@ class PipelineConfig:
         if self.art_mode == "fixed":
             s.append(f"art>{self.art_thr:g}μV")
         elif self.art_mode == "auto":
-            s.append(f"art 상위 {self.art_pct:g}%")
+            s.append(f"art top {self.art_pct:g}%")
         if self.feature in ("bandpower", "relpower"):
             s.append(("ERD " if self.feature == "relpower" else "band-power ") + ",".join(f"{a:g}–{b:g}" for a, b in self.bands))
         else:
