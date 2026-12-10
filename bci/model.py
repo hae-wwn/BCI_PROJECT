@@ -145,7 +145,7 @@ def fit_model(cfg: PipelineConfig, trials: list[TrialWindows]) -> Model:
             y.append(t.label)
     y = np.array(y)
     if (y == 0).sum() < 2 or (y == 1).sum() < 2:
-        raise ValueError("아티팩트 제외 후 클래스별 데이터가 부족합니다")
+        raise ValueError("Not enough data per class after artifact rejection")
     csp = CSP(csp_pairs(cfg)).fit([w.cov for w in wins], y) if cfg.feature == "csp" else None
     m = Model(cfg, csp, None)
     X = np.array([m.features(w) for w in wins])
@@ -194,7 +194,7 @@ def cross_validate(rec, cfg: PipelineConfig, k: int = 5, seed: int = 7) -> CVRes
     n_l = sum(t.label == 0 for t in usable)
     n_r = len(usable) - n_l
     if n_l < 3 or n_r < 3:
-        raise ValueError(f"사용 가능한 trial이 부족합니다 (L{n_l} / R{n_r}, 클래스당 3 이상 필요)")
+        raise ValueError(f"Not enough usable trials (L{n_l} / R{n_r}; at least 3 per class needed)")
     k = min(k, n_l, n_r)
     rng = np.random.default_rng(seed)
     fold = {}
@@ -240,26 +240,26 @@ _C34 = (1, 3)
 # Ready-made configurations for left/right decoding (all: HP 0.5 Hz, notch, BP 8–30, 2 s window;
 # artifact handling follows the current setting)
 COMPARE_PRESETS = [
-    ("기준: 전처리 없음 · C3/C4", dict(chans=_C34, hp=False, notch=False, spatial="none", bandpass=False, art_mode="none",
+    ("Baseline: no preprocessing · C3/C4", dict(chans=_C34, hp=False, notch=False, spatial="none", bandpass=False, art_mode="none",
                                    feature="logvar", win=2.0)),
-    ("C3/C4 · 대역파워 · 공간필터 없음", dict(_ON, chans=_C34, spatial="none", feature="bandpower", bands=_MB)),
-    ("C3/C4 · 대역파워 · CAR", dict(_ON, chans=_C34, spatial="car", feature="bandpower", bands=_MB)),
-    ("C3/C4 · 대역파워 · Laplacian", dict(_ON, chans=_C34, spatial="lap", feature="bandpower", bands=_MB)),
-    ("C3/C4 · 기준선 대비 · 없음", dict(_ON, chans=_C34, spatial="none", feature="relpower", bands=_MB)),
-    ("C3/C4 · 기준선 대비 · CAR", dict(_ON, chans=_C34, spatial="car", feature="relpower", bands=_MB)),
-    ("C3/C4 · 기준선 대비 · Laplacian", dict(_ON, chans=_C34, spatial="lap", feature="relpower", bands=_MB)),
-    ("C3/C4 · 세부대역 5개 · Laplacian", dict(_ON, chans=_C34, spatial="lap", feature="bandpower", bands=_FB5)),
-    ("C3/C4 · 세부대역 5개 · 기준선 대비 · CAR", dict(_ON, chans=_C34, spatial="car", feature="relpower", bands=_FB5)),
+    ("C3/C4 · band power · no spatial filter", dict(_ON, chans=_C34, spatial="none", feature="bandpower", bands=_MB)),
+    ("C3/C4 · band power · CAR", dict(_ON, chans=_C34, spatial="car", feature="bandpower", bands=_MB)),
+    ("C3/C4 · band power · Laplacian", dict(_ON, chans=_C34, spatial="lap", feature="bandpower", bands=_MB)),
+    ("C3/C4 · vs. baseline · no spatial filter", dict(_ON, chans=_C34, spatial="none", feature="relpower", bands=_MB)),
+    ("C3/C4 · vs. baseline · CAR", dict(_ON, chans=_C34, spatial="car", feature="relpower", bands=_MB)),
+    ("C3/C4 · vs. baseline · Laplacian", dict(_ON, chans=_C34, spatial="lap", feature="relpower", bands=_MB)),
+    ("C3/C4 · 5 sub-bands · Laplacian", dict(_ON, chans=_C34, spatial="lap", feature="bandpower", bands=_FB5)),
+    ("C3/C4 · 5 sub-bands · vs. baseline · CAR", dict(_ON, chans=_C34, spatial="car", feature="relpower", bands=_FB5)),
     ("C3/Cz/C4/Pz · CSP", dict(_ON, chans=(1, 2, 3, 4), spatial="none", feature="csp")),
-    ("8채널 · CSP", dict(_ON, chans=tuple(range(8)), spatial="none", feature="csp")),
-    ("8채널 · CSP · CAR", dict(_ON, chans=tuple(range(8)), spatial="car", feature="csp")),
+    ("8 channels · CSP", dict(_ON, chans=tuple(range(8)), spatial="none", feature="csp")),
+    ("8 channels · CSP · CAR", dict(_ON, chans=tuple(range(8)), spatial="car", feature="csp")),
 ]
 
 
 ART_VARIANTS = [
-    ("아티팩트 제외 안 함", dict(art_mode="none")),
-    ("자동 상위 10% 제외", dict(art_mode="auto", art_pct=10.0)),
-    ("고정 150 μV 제외", dict(art_mode="fixed", art_thr=150.0)),
+    ("artifact handling off", dict(art_mode="none")),
+    ("auto, top 10%", dict(art_mode="auto", art_pct=10.0)),
+    ("fixed 150 μV", dict(art_mode="fixed", art_thr=150.0)),
 ]
 
 
@@ -268,11 +268,11 @@ def compare_pipelines(rec, base: PipelineConfig) -> list[tuple[str, PipelineConf
     art = dict(art_mode=base.art_mode, art_thr=base.art_thr, art_pct=base.art_pct)
     presets = [(n, base.with_(**{**art, **kw, "notch_freq": base.notch_freq})) for n, kw in COMPARE_PRESETS
                if not (base.target == "move" and kw.get("feature") == "relpower")]     # needs a cue -> L/R only
-    presets.append(("★ 현재 설정", base))
+    presets.append(("★ Current settings", base))
     for name, kw in ART_VARIANTS:                  # same pipeline, different artifact handling
         cfg = base.with_(**kw)
         if cfg != base:
-            presets.append((f"현재 설정 · {name}", cfg))
+            presets.append((f"Current settings · {name}", cfg))
     for name, cfg in presets:
         try:
             rows.append((name, cfg, cross_validate(rec, cfg)))
