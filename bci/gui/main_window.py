@@ -26,6 +26,7 @@ from ..analysis import erd_analysis, psd
 from ..config import ART_MODES, FEATURES, SPATIAL_FILTERS, TARGETS, PipelineConfig, parse_bands
 from ..constants import CH_NAMES, FS, LEFT, REST, RIGHT
 from .apps import APPS
+from .icon import app_icon
 from ..features import feature_names
 from ..model import compare_pipelines, train
 from ..pipeline import Pipeline, Processed, offline_cache
@@ -1535,7 +1536,15 @@ def apply_font(app):
 
 def main():
     import sys
+    if sys.platform == "win32":                   # own taskbar entry + icon instead of python's
+        try:
+            import ctypes
+            ctypes.windll.shell32.SetCurrentProcessExplicitAppUserModelID("MI_DECODER")
+        except Exception:  # noqa: BLE001
+            pass
     app = QApplication(sys.argv)
+    app.setApplicationName("MI_DECODER")
+    app.setWindowIcon(app_icon())
     apply_font(app)
     app.setStyleSheet(STYLE)
     w = MainWindow()

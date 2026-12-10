@@ -20,7 +20,7 @@ def test_parse_version():
 
 
 def test_evaluate_release():
-    code = ["bci-code-r1.zip", "bci-code-r1.zip.sha256", "BCI_MI-windows.zip"]
+    code = ["bci-code-r1.zip", "bci-code-r1.zip.sha256", "MI_DECODER-windows.zip"]
     assert updater.evaluate_release(rel("v0.1.0", code), "0.1.0", 1).kind == "none"
     u = updater.evaluate_release(rel("v0.2.0", code), "0.1.0", 1)
     assert u.kind == "code" and u.code_url.endswith("bci-code-r1.zip") and u.sha_url.endswith(".sha256")

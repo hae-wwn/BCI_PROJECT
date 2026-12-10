@@ -1,8 +1,8 @@
 """Entry point for running from source and for the PyInstaller exe.
 
-    BCI_MI(.exe)                  start the GUI
-    BCI_MI(.exe) --selftest       headless check of the core (used by CI on the built exe)
-    BCI_MI(.exe) --reset-updates  ignore downloaded code updates, use the bundled code
+    MI_DECODER(.exe)                  start the GUI
+    MI_DECODER(.exe) --selftest       headless check of the core (used by CI on the built exe)
+    MI_DECODER(.exe) --reset-updates  ignore downloaded code updates, use the bundled code
 
 This file is frozen into the exe and is NOT replaced by code updates.
 """
