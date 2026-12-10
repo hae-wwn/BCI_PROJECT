@@ -15,8 +15,8 @@ Unicorn ─BT 시리얼─► acquisition ─► pipeline (HP → 노치 → 공
 ## 실행
 
 ### exe (Windows)
-GitHub **Actions → 최신 실행 → Artifacts → `BCI_MI-windows`** 를 받거나, `v*` 태그를 붙이면 **Releases**에 zip이 올라옵니다.
-압축을 풀고 `BCI_MI.exe` 실행.
+**Releases**에서 `MI_DECODER-windows.zip`을 받아 공유하면 됩니다.
+압축을 모두 푼 뒤 `MI_DECODER` 폴더의 `MI_DECODER.exe` 실행 (zip 안의 `README.txt` 참고).
 
 ### 소스에서
 ```bash
@@ -123,17 +123,17 @@ exe = **런타임**(Python·numpy·scipy·Qt, ~100 MB) + **코드**(`bci/`, 수�
 배포 절차 (자동):
 1. 변경 PR에서 `bci/__init__.py`의 `__version__`을 올림 (예: `0.2.0`)
 2. `requirements.txt`를 바꿨다면 `run_gui.py`의 `RUNTIME`도 +1 (전체 exe 재설치 필요)
-3. `main`에 merge → Actions가 `v0.2.0` 태그·Release를 만들고 `BCI_MI-windows.zip`(전체) +
+3. `main`에 merge → Actions가 `v0.2.0` 태그·Release를 만들고 `MI_DECODER-windows.zip`(전체) +
    `bci-code-r<RUNTIME>.zip`(코드) + `.sha256` 업로드
 - 버전을 안 올린 merge는 Release를 만들지 않음 (빌드·테스트만)
 - 수동 배포도 가능: GitHub에서 `v*` 태그로 Release를 만들면 같은 파일이 붙음
 
 앱 쪽 동작:
-- 시작 시 GitHub Releases의 최신 버전 확인 (메뉴 `도움말 → 업데이트 확인`으로도 가능)
+- 시작 시 GitHub Releases의 최신 버전 확인 (메뉴 `Help → Check for updates`로도 가능)
 - 같은 RUNTIME의 코드 zip이 있으면 → 받아서 `%LOCALAPPDATA%\BCI_MI\updates`에 저장 → **다시 시작하면 적용**
 - RUNTIME이 바뀐 릴리스면 → 릴리스 페이지를 열어 전체 exe를 받도록 안내
 - 받은 코드가 import 단계에서 실패하면 자동으로 exe에 들어 있던 코드로 복귀.
-  수동 복귀: `도움말 → 기본 버전으로 되돌리기` 또는 `BCI_MI.exe --reset-updates`
+  수동 복귀: `Help → Revert to base version` 또는 `MI_DECODER.exe --reset-updates`
 - 업데이트 확인에는 **저장소가 public**이어야 합니다 (private 저장소의 Release는 로그인 없이 받을 수 없음)
 
 ## 주의
