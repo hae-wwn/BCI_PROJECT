@@ -110,26 +110,26 @@ class UnicornSerial(Source):
         try:
             ser = serial.Serial(self.port, 115200, timeout=0.1)
         except Exception as e:  # noqa: BLE001
-            self.error = f"포트를 열 수 없습니다: {e}"
+            self.error = f"Cannot open port: {e}"
             return
         try:
             ser.reset_input_buffer()
             ser.write(START_CMD)
             t0 = time.time()
-            self.status = "데이터 대기 중"
+            self.status = "Waiting for data"
             while not self.stopped:
                 data = ser.read(4096)
                 if data:
                     rows = self.parser.feed(data)
                     if len(rows):
-                        self.status = "수신 중"
+                        self.status = "Receiving"
                         self.queue.put(rows)
                 elif self.parser.frames == 0 and time.time() - t0 > self.timeout:
-                    self.error = (f"{self.timeout:.0f}초간 Unicorn 데이터가 없습니다. 다른 COM 포트(Windows는 '보내는' 포트)를 "
-                                  "고르거나, 헤드셋 전원·Unicorn Suite 점유 여부를 확인하세요.")
+                    self.error = (f"No Unicorn data for {self.timeout:.0f} s. Pick another COM port (on Windows, the 'Outgoing' one), "
+                                  "or check that the headset is on and Unicorn Suite is closed.")
                     break
         except Exception as e:  # noqa: BLE001
-            self.error = f"시리얼 오류: {e}"
+            self.error = f"Serial error: {e}"
         finally:
             try:
                 ser.write(STOP_CMD)
@@ -222,7 +222,7 @@ class Simulator(Source):
     def run(self) -> None:
         t0 = time.perf_counter()
         sent = 0
-        self.status = "시뮬레이터 실행 중"
+        self.status = "Simulator running"
         while not self.stopped:
             due = int((time.perf_counter() - t0) * self.fs)
             if due > sent:
